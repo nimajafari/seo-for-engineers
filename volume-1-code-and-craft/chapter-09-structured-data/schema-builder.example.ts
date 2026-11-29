@@ -5,47 +5,64 @@
 //
 // The builder pattern centralizes the mapping between application
 // data models and Schema.org types. Each builder owns its required-
-// field validation, its enumeration mapping, and its sanitization,
-// so the rest of the application never assembles raw JSON-LD by
-// hand. Builders return `null` (not an incomplete object) when
-// required fields are missing, on the principle that it is always
-// better to emit no structured data than invalid structured data.
+// field validation and its enumeration mapping, and serializeJsonLd()
+// owns sanitization, so the rest of the application never assembles
+// raw JSON-LD by hand. Builders return `null` (not an incomplete
+// object) when required fields are missing, on the principle that it
+// is always better to emit no structured data than invalid structured
+// data.
 //
 // Usage:
 //
-//   import { ProductSchemaBuilder, BreadcrumbSchemaBuilder }
-//     from './schema-builder.example';
+//   import { ProductSchemaBuilder, BreadcrumbSchemaBuilder, serializeJsonLd }
+//     from './schema-builder.example.ts';
 //
 //   const productSchema = new ProductSchemaBuilder().build(product);
-//   const breadcrumbSchema = new BreadcrumbSchemaBuilder().build(crumbs);
-//
-//   // Render each non-null schema as its own <script
-//   // type="application/ld+json"> block.
+//   if (productSchema) {
+//     html += `<script type="application/ld+json">${serializeJsonLd(productSchema)}</script>`;
+//   }
 //
 // Differences from the chapter version:
-//   - description is sanitized only when present (the chapter
-//     version crashes if description is undefined).
+//   - Escaping happens once, on the serialized JSON, in
+//     serializeJsonLd(). Escaping each field before JSON.stringify
+//     doubles the backslash, so a product named "Tom & Jerry" reaches
+//     Google as the literal text "Tom & Jerry".
+//   - description is included only when present (the chapter version
+//     crashes if description is undefined).
 //   - mapAvailability includes Discontinued, matching the chapter's
 //     Django _availability_url helper and the structured-data-
-//     extractor.py validator in this directory.
-//   - the escape helper is shared, so BreadcrumbSchemaBuilder sanitizes
-//     its labels too, not just ProductSchemaBuilder.
+//     extractor.py validator in this directory. An unknown status
+//     skips the schema instead of declaring OutOfStock, which would
+//     contradict a page that shows the product in stock.
+//   - A product with no image URL, or a non-numeric price, is skipped:
+//     Google requires both, and structured-data-extractor.py reports
+//     either as high severity.
 //
 // Reference: SEO for Engineers, Volume 1, Chapter 9.
 
 /**
- * Three-character escape that stops a JSON-LD string value from breaking
- * out of the surrounding <script> tag. Shared by every builder so that
- * all user-controllable strings (product names, breadcrumb labels, ...)
- * are escaped consistently. This is the Failure Mode 8 defense from
- * Chapter 9; any builder that emits an unescaped string reopens the XSS
- * hole the extractor's unsanitized_user_content check exists to catch.
+ * Escapes serialized JSON so it cannot break out of the surrounding
+ * <script> tag. `<`, `>`, and `&` become <, >, and &,
+ * which JSON parsers decode back to the original characters, so the
+ * value Google reads is unchanged. U+2028 and U+2029 are escaped too, for
+ * consumers that evaluate the block as JavaScript. This is the Failure
+ * Mode 8 defense from Chapter 9.
+ *
+ * Apply it to the output of JSON.stringify, never to individual string
+ * values before serializing.
  */
-export function escapeJsonLd(input: string): string {
-  return input
+export function escapeJsonLd(json: string): string {
+  return json
     .replace(/</g, '\\u003c')
     .replace(/>/g, '\\u003e')
-    .replace(/&/g, '\\u0026');
+    .replace(/&/g, '\\u0026')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+}
+
+/** JSON.stringify plus escapeJsonLd: the text to put inside the <script> tag. */
+export function serializeJsonLd(schema: Record<string, unknown>): string {
+  return escapeJsonLd(JSON.stringify(schema));
 }
 
 export interface ProductImage {
@@ -76,16 +93,31 @@ export interface SchemaBuilder<T> {
   build(data: T): Record<string, unknown> | null;
 }
 
+const AVAILABILITY: Record<string, string> = {
+  in_stock: 'https://schema.org/InStock',
+  out_of_stock: 'https://schema.org/OutOfStock',
+  preorder: 'https://schema.org/PreOrder',
+  backorder: 'https://schema.org/BackOrder',
+  discontinued: 'https://schema.org/Discontinued',
+};
+
 export class ProductSchemaBuilder implements SchemaBuilder<ProductPageData> {
   build(data: ProductPageData): Record<string, unknown> | null {
     // Refuse to generate incomplete structured data. The chapter's
     // strict rule: every required Google field must be present, or
     // we emit nothing.
-    if (!data.name || data.price == null) {
+    const images = (data.images ?? []).map((img) => img.url).filter((url): url is string => !!url);
+    const availability = this.mapAvailability(data.availability);
+    const missing = [
+      !data.name && 'name',
+      !Number.isFinite(data.price) && 'price',
+      images.length === 0 && 'image',
+      !availability && `a known availability (got "${data.availability}")`,
+    ].filter(Boolean);
+    if (missing.length) {
       // eslint-disable-next-line no-console
       console.warn(
-        `Structured data skipped for product ${data.sku}: ` +
-          'missing required fields (name and price)',
+        `Structured data skipped for product ${data.sku}: missing ${missing.join(', ')}`,
       );
       return null;
     }
@@ -93,18 +125,16 @@ export class ProductSchemaBuilder implements SchemaBuilder<ProductPageData> {
     const schema: Record<string, unknown> = {
       '@context': 'https://schema.org',
       '@type': 'Product',
-      name: this.sanitize(data.name),
+      name: data.name,
       sku: data.sku,
-      image: data.images.filter((img) => img.url).map((img) => img.url as string),
+      image: images,
     };
 
-    // Description is optional. Sanitize only when present so an
-    // undefined description does not crash the builder.
     if (data.description) {
-      schema.description = this.sanitize(data.description);
+      schema.description = data.description;
     }
     if (data.brand) {
-      schema.brand = { '@type': 'Brand', name: this.sanitize(data.brand) };
+      schema.brand = { '@type': 'Brand', name: data.brand };
     }
     if (data.gtin) {
       schema.gtin13 = data.gtin;
@@ -115,7 +145,7 @@ export class ProductSchemaBuilder implements SchemaBuilder<ProductPageData> {
       url: data.canonicalUrl,
       priceCurrency: data.currency,
       price: data.price,
-      availability: this.mapAvailability(data.availability),
+      availability,
       itemCondition: 'https://schema.org/NewCondition',
     };
 
@@ -130,19 +160,10 @@ export class ProductSchemaBuilder implements SchemaBuilder<ProductPageData> {
     return schema;
   }
 
-  private sanitize(input: string): string {
-    return escapeJsonLd(input);
-  }
-
-  private mapAvailability(status: string): string {
-    const map: Record<string, string> = {
-      in_stock: 'https://schema.org/InStock',
-      out_of_stock: 'https://schema.org/OutOfStock',
-      preorder: 'https://schema.org/PreOrder',
-      backorder: 'https://schema.org/BackOrder',
-      discontinued: 'https://schema.org/Discontinued',
-    };
-    return map[status] || 'https://schema.org/OutOfStock';
+  // The Schema.org URL for an application stock status, or null when
+  // the status has no mapping.
+  mapAvailability(status: string): string | null {
+    return Object.hasOwn(AVAILABILITY, status) ? AVAILABILITY[status] : null;
   }
 }
 
@@ -156,13 +177,12 @@ export class BreadcrumbSchemaBuilder
     return {
       '@context': 'https://schema.org',
       '@type': 'BreadcrumbList',
-      // Breadcrumb labels are page-derived (category names, titles) and
-      // must be escaped just like product fields, or they reopen the
-      // Failure Mode 8 injection hole.
+      // Labels are page-derived (category names, titles); serializeJsonLd()
+      // escapes them along with everything else.
       itemListElement: data.map((item, index) => ({
         '@type': 'ListItem',
         position: index + 1,
-        name: escapeJsonLd(item.label),
+        name: item.label,
         item: item.url,
       })),
     };
