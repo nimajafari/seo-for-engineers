@@ -10,41 +10,75 @@
 // Default checks:
 //
 //   name      Product.name in JSON-LD appears in the page <h1>.
-//   price     Offer.price numeric value, formatted with the declared
-//             priceCurrency, appears in the visible page text.
+//   price     Offer.price appears in the visible page text as a whole
+//             number, in any common format (1234.56, 1,234.56,
+//             1.234,56, 1 234,56; 1,500 for a whole price). 49.99 does
+//             not match $149.99. The currency symbol is not compared.
 //   stock     Offer.availability is consistent with stock-status text
-//             visible on the page.
+//             visible on the page, and no visible text contradicts it.
 //   breadcrumb
 //             Each BreadcrumbList name appears in a visible <nav>
 //             landmark.
+//
+// "Visible" means document.body.innerText after the page settles:
+// hidden elements, <template>, and <script> contents do not count.
 //
 // Usage:
 //   node schema-consistency-checker.js https://example.com/products/widget
 //   node schema-consistency-checker.js --urls <url> <url>
 //   node schema-consistency-checker.js <url> --checks name,price
 //
+// Exit codes: 0 no high-severity findings, 1 at least one high-severity
+// finding, 2 usage error or a URL that could not be checked (page load
+// failed or HTTP status >= 400) and no high-severity findings elsewhere.
+//
 // Reference: SEO for Engineers, Volume 1, Chapter 9.
 
-import { chromium } from 'playwright';
+import { realpathSync } from 'node:fs';
 import process from 'node:process';
+import { pathToFileURL } from 'node:url';
 
-const DEFAULT_CHECKS = ['name', 'price', 'stock', 'breadcrumb'];
+export const DEFAULT_CHECKS = ['name', 'price', 'stock', 'breadcrumb'];
 
-// Schema.org availability URL to substrings that, if present in the
-// visible page text, imply consistency. Case-insensitive match.
-const AVAILABILITY_TEXT_SIGNALS = {
-  'https://schema.org/InStock': ['in stock', 'available', 'add to cart', 'add to bag', 'buy now'],
-  'https://schema.org/OutOfStock': ['out of stock', 'sold out', 'unavailable'],
-  'https://schema.org/PreOrder': ['pre-order', 'preorder', 'pre order'],
-  'https://schema.org/BackOrder': ['back order', 'backorder', 'backordered'],
-  'https://schema.org/SoldOut': ['sold out'],
-  'https://schema.org/Discontinued': ['discontinued', 'no longer available'],
-  'https://schema.org/LimitedAvailability': ['limited stock', 'limited availability', 'few left'],
+const NAVIGATION_TIMEOUT_MS = 30_000;
+// networkidle never arrives on pages with analytics beacons or
+// long-polling, so the wait for it is capped, then a short settle delay
+// covers scripts that change the page after the last response.
+const NETWORK_IDLE_CAP_MS = 5_000;
+const SETTLE_MS = 500;
+
+const IN_STOCK_TEXT = ['in stock', 'available now', 'add to cart', 'add to bag', 'add to basket', 'buy now'];
+const OUT_OF_STOCK_TEXT = ['out of stock', 'sold out', 'unavailable', 'no longer available'];
+
+// Schema.org availability name to phrases that, if present in the
+// visible page text, imply consistency. Matched case-insensitively as
+// whole words, so "available" never matches "unavailable".
+export const AVAILABILITY_TEXT_SIGNALS = {
+  InStock: IN_STOCK_TEXT,
+  OutOfStock: OUT_OF_STOCK_TEXT,
+  PreOrder: ['pre-order', 'preorder', 'pre order'],
+  BackOrder: ['back order', 'backorder', 'backordered'],
+  SoldOut: ['sold out', 'out of stock'],
+  Discontinued: ['discontinued', 'no longer available'],
+  LimitedAvailability: ['limited stock', 'limited availability', 'few left'],
 };
 
-function parseArgs(argv) {
+// Declared states whose visible opposite is reported as a conflict.
+// Out-of-stock markup on a page that offers the product for sale is the
+// Failure Mode 4 pattern; in-stock markup on a page that says "sold
+// out" is too, but a "sold out" badge on a related product is common,
+// so that direction is medium severity.
+const CONFLICTS = {
+  OutOfStock: { text: IN_STOCK_TEXT, severity: 'high' },
+  SoldOut: { text: IN_STOCK_TEXT, severity: 'high' },
+  Discontinued: { text: IN_STOCK_TEXT, severity: 'high' },
+  InStock: { text: ['out of stock', 'sold out'], severity: 'medium' },
+};
+
+export class UsageError extends Error {}
+
+export function parseArgs(tokens) {
   const args = { urls: [], checks: DEFAULT_CHECKS };
-  const tokens = argv.slice(2);
   for (let i = 0; i < tokens.length; i++) {
     const t = tokens[i];
     if (t === '--urls') {
@@ -52,47 +86,119 @@ function parseArgs(argv) {
         args.urls.push(tokens[++i]);
       }
     } else if (t === '--checks') {
-      args.checks = tokens[++i].split(',').map((s) => s.trim()).filter(Boolean);
-    } else if (t.startsWith('http')) {
+      const value = tokens[++i];
+      if (value === undefined || value.startsWith('--')) {
+        throw new UsageError('--checks needs a comma-separated list');
+      }
+      args.checks = value.split(',').map((s) => s.trim()).filter(Boolean);
+      const unknown = args.checks.filter((c) => !DEFAULT_CHECKS.includes(c));
+      if (unknown.length || args.checks.length === 0) {
+        throw new UsageError(
+          `unknown check ${unknown.join(', ') || '(none)'}; choose from ${DEFAULT_CHECKS.join(', ')}`
+        );
+      }
+    } else if (t.startsWith('--')) {
+      throw new UsageError(`unknown option ${t}`);
+    } else {
       args.urls.push(t);
     }
   }
+  for (const url of args.urls) {
+    if (!/^https?:\/\//i.test(url)) throw new UsageError(`not an absolute http(s) URL: ${url}`);
+  }
+  if (args.urls.length === 0) throw new UsageError('no URLs given');
   return args;
 }
 
-function getType(obj) {
-  if (!obj || typeof obj !== 'object') return null;
-  const t = obj['@type'];
-  if (Array.isArray(t)) return t[0] || null;
-  return typeof t === 'string' ? t : null;
+// A Schema.org name with any "https://schema.org/" or "schema:" prefix
+// removed, so the three forms Google accepts compare equal.
+export function schemaName(value) {
+  return String(value ?? '').trim().replace(/^(?:https?:\/\/schema\.org\/|schema:)/i, '');
 }
 
-function flatten(parsed) {
-  if (Array.isArray(parsed)) {
-    return parsed.flatMap(flatten);
-  }
+export function getTypes(obj) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return [];
+  const t = obj['@type'];
+  return (Array.isArray(t) ? t : [t])
+    .filter((v) => typeof v === 'string' && v.trim())
+    .map(schemaName);
+}
+
+export function flatten(parsed) {
+  if (Array.isArray(parsed)) return parsed.flatMap(flatten);
   if (parsed && typeof parsed === 'object') {
-    if (Array.isArray(parsed['@graph'])) {
-      return parsed['@graph'];
-    }
+    if (Array.isArray(parsed['@graph'])) return parsed['@graph'].flatMap(flatten);
     return [parsed];
   }
   return [];
 }
 
-function findByType(blocks, type) {
-  return blocks.find((b) => getType(b) === type) || null;
+export function findByType(blocks, type) {
+  return blocks.find((b) => getTypes(b).includes(type)) || null;
 }
 
-function normalize(s) {
-  return (s || '').replace(/\s+/g, ' ').trim().toLowerCase();
+export function normalize(s) {
+  return String(s ?? '').replace(/\s+/g, ' ').trim().toLowerCase();
 }
 
-function checkName(blocks, page, findings) {
+function escapeRegExp(s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+// True when `phrase` occurs in `text` as whole words.
+export function containsPhrase(text, phrase) {
+  const pattern = escapeRegExp(normalize(phrase)).replace(/ /g, '\\s+');
+  return new RegExp(`(?<![\\p{L}\\p{N}])${pattern}(?![\\p{L}\\p{N}])`, 'iu').test(text);
+}
+
+// The ways a price is commonly printed: every pairing of a thousands
+// separator (none, comma, dot, space, no-break space, narrow no-break
+// space) with a decimal separator (dot, comma), plus the bare whole
+// number when the price has no cents (1500, 1,500).
+export function priceVariants(price) {
+  const num = Number(price);
+  if (price === '' || price === null || !Number.isFinite(num)) return [];
+  const [whole, cents] = Math.abs(num).toFixed(2).split('.');
+  const variants = new Set();
+  for (const sep of ['', ',', '.', ' ', '\u00a0', '\u202f']) {
+    const grouped = whole.replace(/\B(?=(\d{3})+(?!\d))/g, sep);
+    for (const dec of ['.', ',']) {
+      if (dec !== sep) variants.add(`${grouped}${dec}${cents}`);
+    }
+    if (cents === '00') variants.add(grouped);
+  }
+  return Array.from(variants);
+}
+
+// True when one of the variants appears as a whole number: not preceded
+// by a digit or separator, and not followed by more digits.
+export function priceAppears(price, text) {
+  return priceVariants(price).some((v) =>
+    new RegExp(`(?<![\\d.,])${escapeRegExp(v)}(?![\\d]|[.,]\\d)`).test(text)
+  );
+}
+
+function productOffer(blocks) {
+  const product = findByType(blocks, 'Product');
+  if (!product) return { product: null, offer: null };
+  let offer = product.offers;
+  if (Array.isArray(offer)) offer = offer[0];
+  if (!offer || typeof offer !== 'object') offer = findByType(blocks, 'Offer');
+  return { product, offer };
+}
+
+// Offer.price, or the price on its priceSpecification.
+function offerField(offer, name) {
+  if (offer[name] !== undefined && offer[name] !== '') return offer[name];
+  const specs = [].concat(offer.priceSpecification ?? []);
+  return specs.find((s) => s && s[name] !== undefined)?.[name];
+}
+
+export function checkName(blocks, page, findings) {
   const product = findByType(blocks, 'Product');
   if (!product || !product.name) return;
   const declared = normalize(product.name);
-  const h1Text = normalize(page.h1Text || '');
+  const h1Text = normalize(page.h1Text);
   if (!h1Text) {
     findings.push({
       severity: 'medium',
@@ -112,84 +218,35 @@ function checkName(blocks, page, findings) {
   }
 }
 
-function formatPriceVariants(price, currency) {
-  // Try common price formats. 1234.56, 1,234.56, 1.234,56, 1234.5, etc.
-  const num = Number(price);
-  if (!Number.isFinite(num)) return [];
-  const fixed2 = num.toFixed(2);
-  const fixed0 = String(Math.round(num));
-  const withCommaThousand = fixed2.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
-  const withDotThousand = fixed2
-    .replace('.', ',')
-    .replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+export function checkPrice(blocks, page, findings) {
+  const { offer } = productOffer(blocks);
+  if (!offer) return;
+  const price = offerField(offer, 'price');
+  const currency = offerField(offer, 'priceCurrency');
+  if (price === undefined || priceVariants(price).length === 0) return;
 
-  const currencySymbols = {
-    USD: ['$', 'US$'],
-    EUR: ['€', 'EUR'],
-    GBP: ['£', 'GBP'],
-    JPY: ['¥', 'JPY'],
-    CAD: ['CA$', 'C$', '$'],
-    AUD: ['A$', '$'],
-  };
-  const symbols = currencySymbols[currency] || [currency];
-
-  const variants = new Set();
-  for (const numStr of [fixed2, fixed0, withCommaThousand, withDotThousand]) {
-    variants.add(numStr);
-    for (const sym of symbols) {
-      variants.add(`${sym}${numStr}`);
-      variants.add(`${sym} ${numStr}`);
-      variants.add(`${numStr} ${sym}`);
-      variants.add(`${numStr}${sym}`);
-    }
-  }
-  return Array.from(variants);
-}
-
-function checkPrice(blocks, page, findings) {
-  const product = findByType(blocks, 'Product');
-  if (!product) return;
-
-  let offer = null;
-  if (product.offers) {
-    offer = Array.isArray(product.offers) ? product.offers[0] : product.offers;
-  } else {
-    offer = findByType(blocks, 'Offer');
-  }
-  if (!offer || offer.price === undefined || !offer.priceCurrency) return;
-
-  const variants = formatPriceVariants(offer.price, offer.priceCurrency);
-  const text = (page.bodyText || '').toLowerCase();
-  const found = variants.some((v) => text.includes(v.toLowerCase()));
-  if (!found) {
+  if (!priceAppears(price, page.bodyText ?? '')) {
     findings.push({
       severity: 'high',
       rule: 'price_mismatch',
       message:
-        `Offer.price ${offer.price} ${offer.priceCurrency} is declared in JSON-LD ` +
+        `Offer.price ${price}${currency ? ` ${currency}` : ''} is declared in JSON-LD ` +
         `but does not appear in the visible page text in any common ` +
-        `format (tried: ${variants.slice(0, 6).join(', ')}...).`,
+        `format (tried: ${priceVariants(price).slice(0, 4).join(', ')}, ...).`,
     });
   }
 }
 
-function checkStock(blocks, page, findings) {
-  const product = findByType(blocks, 'Product');
-  if (!product) return;
-  let offer = null;
-  if (product.offers) {
-    offer = Array.isArray(product.offers) ? product.offers[0] : product.offers;
-  } else {
-    offer = findByType(blocks, 'Offer');
-  }
+export function checkStock(blocks, page, findings) {
+  const { offer } = productOffer(blocks);
   if (!offer || !offer.availability) return;
 
-  const signals = AVAILABILITY_TEXT_SIGNALS[offer.availability];
-  if (!signals) return; // Already flagged as unknown by the Python script.
+  const declared = schemaName(offer.availability);
+  const signals = AVAILABILITY_TEXT_SIGNALS[declared];
+  if (!signals) return; // No text signals for this value; the Python script validates the enum.
 
-  const text = (page.bodyText || '').toLowerCase();
-  const found = signals.some((s) => text.includes(s));
-  if (!found) {
+  const text = page.bodyText ?? '';
+  if (!signals.some((s) => containsPhrase(text, s))) {
     findings.push({
       severity: 'high',
       rule: 'stock_mismatch',
@@ -200,27 +257,23 @@ function checkStock(blocks, page, findings) {
     });
   }
 
-  // Also flag the inverse, an "in stock" UI signal with an OutOfStock markup.
-  if (offer.availability === 'https://schema.org/OutOfStock') {
-    const inStockSignals = AVAILABILITY_TEXT_SIGNALS['https://schema.org/InStock'];
-    const inStockTextFound = inStockSignals.some((s) => text.includes(s));
-    if (inStockTextFound) {
-      findings.push({
-        severity: 'high',
-        rule: 'stock_conflict',
-        message:
-          `Offer.availability is "OutOfStock" but the page shows in-stock ` +
-          `text (e.g. "in stock", "add to cart"). This is the Failure ` +
-          `Mode 4 pattern.`,
-      });
-    }
+  const conflict = CONFLICTS[declared];
+  const shown = conflict?.text.filter((s) => containsPhrase(text, s)) ?? [];
+  if (shown.length) {
+    findings.push({
+      severity: conflict.severity,
+      rule: 'stock_conflict',
+      message:
+        `Offer.availability is "${declared}" but the page shows ` +
+        `${shown.map((s) => `"${s}"`).join(', ')}. This is the Failure Mode 4 pattern.`,
+    });
   }
 }
 
-function checkBreadcrumb(blocks, page, findings) {
+export function checkBreadcrumb(blocks, page, findings) {
   const bl = findByType(blocks, 'BreadcrumbList');
   if (!bl || !Array.isArray(bl.itemListElement)) return;
-  const navText = normalize(page.navText || '');
+  const navText = normalize(page.navText);
   if (!navText) {
     findings.push({
       severity: 'medium',
@@ -232,109 +285,138 @@ function checkBreadcrumb(blocks, page, findings) {
     return;
   }
   for (const item of bl.itemListElement) {
-    if (!item || !item.name) continue;
-    const name = normalize(item.name);
-    if (!navText.includes(name)) {
+    const name = item?.name ?? item?.item?.name;
+    if (!name) continue;
+    if (!navText.includes(normalize(name))) {
       findings.push({
         severity: 'medium',
         rule: 'breadcrumb_item_not_visible',
         message:
-          `BreadcrumbList item "${item.name}" (position ${item.position}) ` +
+          `BreadcrumbList item "${name}" (position ${item.position}) ` +
           `does not appear in any <nav> on the page.`,
       });
     }
   }
 }
 
-async function checkOne(url, checks, browser) {
-  const result = {
-    url,
-    blocks_found: 0,
-    findings: [],
-  };
+const CHECKS = { name: checkName, price: checkPrice, stock: checkStock, breadcrumb: checkBreadcrumb };
 
+// Runs the selected checks over what was read from one page. Pure, so
+// the rules are testable without a browser.
+//   page: { blocks: [parsed JSON-LD], h1Text, navText, bodyText }
+export function evaluate(page, checks = DEFAULT_CHECKS) {
+  const flat = page.blocks.flatMap(flatten);
+  const findings = [];
+  for (const name of checks) CHECKS[name](flat, page, findings);
+  return { blocksFound: flat.length, findings };
+}
+
+export function counts(findings) {
+  return {
+    high: findings.filter((f) => f.severity === 'high').length,
+    medium: findings.filter((f) => f.severity === 'medium').length,
+    low: findings.filter((f) => f.severity === 'low').length,
+  };
+}
+
+export function statusLabel(result) {
+  if (result.error) return 'ERROR';
+  return result.counts.high > 0 ? 'FAIL' : 'OK';
+}
+
+export function exitCode(results) {
+  const labels = results.map(statusLabel);
+  if (labels.includes('FAIL')) return 1;
+  if (labels.includes('ERROR')) return 2;
+  return 0;
+}
+
+// Runs in the page.
+function readPage() {
+  const blocks = [];
+  let parseErrors = 0;
+  for (const s of document.querySelectorAll('script[type="application/ld+json" i]')) {
+    try {
+      blocks.push(JSON.parse(s.textContent || ''));
+    } catch {
+      parseErrors++; // structured-data-extractor.py reports the details.
+    }
+  }
+  const h1 = document.querySelector('h1');
+  return {
+    blocks,
+    parseErrors,
+    h1Text: h1 ? (h1.innerText || h1.textContent || '').trim() : '',
+    navText: Array.from(document.querySelectorAll('nav'))
+      .map((n) => n.innerText || '')
+      .join(' '),
+    // innerText of the live body is the rendered text: display:none
+    // elements, <template>, and <script> contents are left out. (On a
+    // detached clone innerText falls back to textContent, which
+    // includes them.)
+    bodyText: document.body ? document.body.innerText || '' : '',
+  };
+}
+
+async function checkOne(url, checks, browser) {
+  const result = { url, status: null, blocks_found: 0, parse_errors: 0, findings: [], error: null };
   const context = await browser.newContext();
   const page = await context.newPage();
   try {
-    await page.goto(url, { waitUntil: 'networkidle', timeout: 30_000 });
-
-    const data = await page.evaluate(() => {
-      const scripts = Array.from(
-        document.querySelectorAll('script[type="application/ld+json"]')
-      );
-      const blocks = [];
-      for (const s of scripts) {
-        try {
-          const parsed = JSON.parse(s.textContent || '');
-          blocks.push(parsed);
-        } catch {
-          // Skip blocks that fail to parse, the Python script reports these.
-        }
-      }
-
-      const h1 = document.querySelector('h1');
-      const navs = Array.from(document.querySelectorAll('nav'));
-      const navText = navs.map((n) => n.innerText || '').join(' ');
-      // Strip <script> and <style> from bodyText.
-      const body = document.body ? document.body.cloneNode(true) : null;
-      if (body) {
-        body.querySelectorAll('script, style, noscript').forEach((el) => el.remove());
-      }
-      const bodyText = body ? (body.innerText || '') : '';
-
-      return {
-        blocks,
-        h1Text: h1 ? (h1.textContent || '').trim() : '',
-        navText,
-        bodyText,
-      };
-    });
-
-    const flat = data.blocks.flatMap(flatten);
-    result.blocks_found = flat.length;
-
-    if (checks.includes('name')) checkName(flat, data, result.findings);
-    if (checks.includes('price')) checkPrice(flat, data, result.findings);
-    if (checks.includes('stock')) checkStock(flat, data, result.findings);
-    if (checks.includes('breadcrumb')) checkBreadcrumb(flat, data, result.findings);
+    const response = await page.goto(url, { waitUntil: 'load', timeout: NAVIGATION_TIMEOUT_MS });
+    result.status = response?.status() ?? null;
+    if (result.status !== null && result.status >= 400) {
+      result.error = `HTTP ${result.status}`;
+    } else {
+      await page.waitForLoadState('networkidle', { timeout: NETWORK_IDLE_CAP_MS }).catch(() => {});
+      await page.waitForTimeout(SETTLE_MS);
+      const data = await page.evaluate(readPage);
+      const { blocksFound, findings } = evaluate(data, checks);
+      result.blocks_found = blocksFound;
+      result.parse_errors = data.parseErrors;
+      result.findings = findings;
+    }
   } catch (err) {
-    result.findings.push({
-      severity: 'high',
-      rule: 'page_load_failed',
-      message: err.message,
-    });
+    result.error = `page load failed: ${err.message.split('\n')[0]}`;
   } finally {
     await context.close();
   }
-
-  result.counts = {
-    high: result.findings.filter((f) => f.severity === 'high').length,
-    medium: result.findings.filter((f) => f.severity === 'medium').length,
-    low: result.findings.filter((f) => f.severity === 'low').length,
-  };
+  result.counts = counts(result.findings);
   return result;
 }
 
 async function main() {
-  const args = parseArgs(process.argv);
-  if (args.urls.length === 0) {
+  let args;
+  try {
+    args = parseArgs(process.argv.slice(2));
+  } catch (err) {
+    if (!(err instanceof UsageError)) throw err;
+    console.error(`schema-consistency-checker: ${err.message}`);
     console.error(
       'Usage: node schema-consistency-checker.js <url> [<url> ...] [--checks name,price,stock,breadcrumb]'
     );
-    process.exit(2);
+    return 2;
   }
 
-  const browser = await chromium.launch();
+  const { chromium } = await import('playwright');
+  let browser;
+  try {
+    browser = await chromium.launch();
+  } catch (err) {
+    console.error(`schema-consistency-checker: cannot launch Chromium: ${err.message.split('\n')[0]}`);
+    console.error('Run `npx playwright install chromium` first.');
+    return 2;
+  }
+
   const results = [];
   try {
     for (const url of args.urls) {
       const result = await checkOne(url, args.checks, browser);
       results.push(result);
-      const status = result.counts.high === 0 ? 'OK' : 'FAIL';
-      console.error(
-        `${status}\t${result.url}\tblocks=${result.blocks_found} ` +
-          `h=${result.counts.high} m=${result.counts.medium} l=${result.counts.low}`
-      );
+      const detail = result.error
+        ? `error=${result.error}`
+        : `blocks=${result.blocks_found} h=${result.counts.high} m=${result.counts.medium} l=${result.counts.low}`;
+      console.error(`${statusLabel(result)}\t${result.url}\t${detail}`);
     }
   } finally {
     await browser.close();
@@ -344,13 +426,19 @@ async function main() {
     results,
     summary: {
       urls_checked: results.length,
+      urls_with_errors: results.filter((r) => r.error).length,
       high_severity_total: results.reduce((s, r) => s + r.counts.high, 0),
       medium_severity_total: results.reduce((s, r) => s + r.counts.medium, 0),
       low_severity_total: results.reduce((s, r) => s + r.counts.low, 0),
     },
   };
   console.log(JSON.stringify(out, null, 2));
-  process.exit(out.summary.high_severity_total > 0 ? 1 : 0);
+  return exitCode(results);
 }
 
-main();
+const invokedDirectly =
+  process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href;
+if (invokedDirectly) {
+  // exitCode, not process.exit(), so piped stdout is flushed first.
+  process.exitCode = await main();
+}

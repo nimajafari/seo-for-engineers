@@ -5,12 +5,17 @@
   "type": "module",
   "description": "Structured data diagnostic scripts for Chapter 9 of SEO for Engineers, Volume 1.",
   "scripts": {
-    "check:consistency": "node schema-consistency-checker.js"
+    "check:consistency": "node schema-consistency-checker.js",
+    "validate": "node ci-validate-structured-data.example.js",
+    "test": "node --test"
   },
   "dependencies": {
-    "playwright": "^1.45.0"
+    "ajv": "^8.20.0",
+    "ajv-formats": "^3.0.1",
+    "jsdom": "^31.0.1",
+    "playwright": "^1.65.0"
   },
   "engines": {
-    "node": ">=18"
+    "node": "^22.22.2 || ^24.15.0 || >=26.0.0"
   }
 }

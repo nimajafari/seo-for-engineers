@@ -25,6 +25,16 @@ Severity buckets:
 
   Low severity. Missing optional but valuable fields.
 
+Every typed node is checked, not just the top level: a FAQPage nested
+as the mainEntity of a WebPage is still flagged, and a Product or
+Recipe inside an ItemList is still validated. The sanitization check
+reads the raw block text, so a value escaped as \\u003c passes and only
+a literal "<script" or "<!--" in the page source is reported.
+
+Exit codes: 0 no high-severity findings, 1 at least one high-severity
+finding, 2 usage error or a URL that could not be audited (network
+error or HTTP status >= 400) and no high-severity findings elsewhere.
+
 Usage:
     python structured-data-extractor.py --url https://example.com/
     python structured-data-extractor.py --urls-file urls.txt
@@ -48,6 +58,7 @@ from typing import Any
 
 import requests
 from bs4 import BeautifulSoup
+from requests.utils import get_encoding_from_headers
 
 REQUEST_TIMEOUT_SECONDS = 20
 USER_AGENT = (
@@ -102,8 +113,17 @@ VALID_AVAILABILITY_NAMES = {url.rsplit("/", 1)[-1] for url in VALID_AVAILABILITY
 # Currency code regex (ISO 4217).
 ISO_4217_RE = re.compile(r"^[A-Z]{3}$")
 
-# Indicators that a string contains unsanitized HTML.
-HTML_SIGNIFICANT_RE = re.compile(r"<\s*/?\s*script", re.IGNORECASE)
+# Markup that can end or confuse the surrounding <script> element. The
+# check runs against the raw block text: inside the page source, a
+# correctly escaped value reads \u003cscript, which JSON decodes back to
+# "<script", so testing decoded values alone flags escaped markup too.
+HTML_SIGNIFICANT_RE = re.compile(r"<\s*/?\s*script|<!--", re.IGNORECASE)
+
+# Prefixes that name a Schema.org type in full ("https://schema.org/Product")
+# or as a compact IRI ("schema:Product"); both mean the bare name.
+SCHEMA_ORG_PREFIX_RE = re.compile(r"^(?:https?://schema\.org/|schema:)", re.IGNORECASE)
+
+JSONLD_MIME = "application/ld+json"
 
 
 @dataclass
@@ -123,6 +143,7 @@ class BlockReport:
 
     index: int
     schema_type: str | None
+    schema_types: list[str] = field(default_factory=list)
     findings: list[Finding] = field(default_factory=list)
     parse_error: str | None = None
 
@@ -132,6 +153,7 @@ class PageReport:
     """Aggregate audit output for a single URL."""
 
     url: str
+    final_url: str | None = None
     fetched: bool = False
     status_code: int | None = None
     error: str | None = None
@@ -144,6 +166,7 @@ class PageReport:
         ]
         return {
             "url": self.url,
+            "final_url": self.final_url,
             "fetched": self.fetched,
             "status_code": self.status_code,
             "error": self.error,
@@ -152,6 +175,7 @@ class PageReport:
                 {
                     "index": b.index,
                     "schema_type": b.schema_type,
+                    "schema_types": b.schema_types,
                     "parse_error": b.parse_error,
                     "findings": [
                         {
@@ -174,40 +198,87 @@ class PageReport:
         }
 
 
-def fetch(url: str) -> tuple[int, str]:
-    """Fetch a URL and return status code and body."""
+@dataclass
+class Fetched:
+    """One HTTP response, kept as bytes so the HTML parser can decode it."""
+
+    status: int
+    url: str
+    body: bytes
+    charset: str | None
+
+
+def header_charset(content_type: str | None) -> str | None:
+    """The charset parameter of a Content-Type header, if it names one.
+
+    requests falls back to ISO-8859-1 for any text/* response without a
+    charset, which garbles UTF-8 pages. Only an explicit charset is
+    returned; otherwise the parser reads <meta charset> or detects it.
+    """
+    if not content_type or "charset" not in content_type.lower():
+        return None
+    return get_encoding_from_headers({"content-type": content_type})
+
+
+def fetch(url: str) -> Fetched:
+    """Fetch a URL, following redirects. Error statuses are returned, not raised."""
     response = requests.get(
         url,
         timeout=REQUEST_TIMEOUT_SECONDS,
         headers={"User-Agent": USER_AGENT},
         allow_redirects=True,
     )
-    response.raise_for_status()
-    return response.status_code, response.text
+    return Fetched(
+        status=response.status_code,
+        url=response.url,
+        body=response.content,
+        charset=header_charset(response.headers.get("Content-Type")),
+    )
 
 
-def extract_jsonld_blocks(html: str) -> list[tuple[int, str]]:
+def is_jsonld_script(tag: Any) -> bool:
+    """True for <script type="application/ld+json">, matched as browsers do.
+
+    MIME types are case-insensitive, so "application/LD+JSON" counts.
+    """
+    if getattr(tag, "name", None) != "script":
+        return False
+    return str(tag.get("type") or "").strip().lower() == JSONLD_MIME
+
+
+def extract_jsonld_blocks(
+    html: str | bytes, charset: str | None = None
+) -> list[tuple[int, str]]:
     """Return (index, raw_text) for each application/ld+json script."""
-    soup = BeautifulSoup(html, "html.parser")
+    if isinstance(html, bytes):
+        soup = BeautifulSoup(html, "html.parser", from_encoding=charset)
+    else:
+        soup = BeautifulSoup(html, "html.parser")
     blocks = []
-    for index, script in enumerate(
-        soup.find_all("script", attrs={"type": "application/ld+json"})
-    ):
+    for index, script in enumerate(soup.find_all(is_jsonld_script)):
         text = script.string or script.text or ""
         blocks.append((index, text.strip()))
     return blocks
 
 
-def get_type(obj: Any) -> str | None:
-    """Return @type as a string, even if the value is an array."""
+def type_name(value: Any) -> str:
+    """A @type value as a bare Schema.org name."""
+    return SCHEMA_ORG_PREFIX_RE.sub("", str(value).strip())
+
+
+def get_types(obj: Any) -> list[str]:
+    """Every @type of a node, as bare names. @type may be a string or an array."""
     if not isinstance(obj, dict):
-        return None
+        return []
     t = obj.get("@type")
-    if isinstance(t, list) and t:
-        return str(t[0])
-    if isinstance(t, str):
-        return t
-    return None
+    values = t if isinstance(t, list) else [t]
+    return [type_name(v) for v in values if isinstance(v, str) and v.strip()]
+
+
+def get_type(obj: Any) -> str | None:
+    """The first @type of a node, or None."""
+    types = get_types(obj)
+    return types[0] if types else None
 
 
 def flatten_blocks(parsed: Any) -> list[dict]:
@@ -220,31 +291,37 @@ def flatten_blocks(parsed: Any) -> list[dict]:
     if isinstance(parsed, dict):
         graph = parsed.get("@graph")
         if isinstance(graph, list):
-            return graph
+            return flatten_blocks(graph)
         return [parsed]
     return []
 
 
-def find_unsanitized_strings(
-    obj: Any, path: str = ""
-) -> list[tuple[str, str]]:
-    """Find string values that contain unsanitized script-tag markers."""
-    findings = []
+def _strings_with_markup(obj: Any, path: str) -> list[tuple[str, str]]:
+    found = []
     if isinstance(obj, dict):
         for k, v in obj.items():
-            findings.extend(find_unsanitized_strings(v, f"{path}.{k}"))
+            found.extend(_strings_with_markup(v, f"{path}.{k}"))
     elif isinstance(obj, list):
         for i, item in enumerate(obj):
-            findings.extend(find_unsanitized_strings(item, f"{path}[{i}]"))
-    elif isinstance(obj, str):
-        if HTML_SIGNIFICANT_RE.search(obj):
-            findings.append((path.lstrip("."), obj))
-    return findings
+            found.extend(_strings_with_markup(item, f"{path}[{i}]"))
+    elif isinstance(obj, str) and HTML_SIGNIFICANT_RE.search(obj):
+        found.append((path.lstrip("."), obj))
+    return found
 
 
-def check_deprecated_type(
-    obj: dict, schema_type: str, report: BlockReport
-) -> None:
+def find_unsanitized_strings(obj: Any, raw: str) -> list[tuple[str, str]]:
+    """(path, value) for string values whose markup is unescaped in `raw`.
+
+    `raw` is the block text as it appears in the page source. If it holds
+    no literal "<script" or "<!--", every such value was escaped (for
+    example as \\u003c) and nothing is reported.
+    """
+    if not HTML_SIGNIFICANT_RE.search(raw):
+        return []
+    return _strings_with_markup(obj, "")
+
+
+def check_deprecated_type(schema_type: str, report: BlockReport) -> None:
     """Flag deprecated rich-result types from the chapter."""
     if schema_type in DEPRECATED_TYPES:
         # Question is only deprecated as the primary type of an FAQPage.
@@ -316,14 +393,15 @@ def check_product(obj: dict, report: BlockReport) -> None:
             )
         )
 
-    # Validate nested Offer.
+    # Validate nested Offer or AggregateOffer.
     offers = obj.get("offers")
-    if isinstance(offers, dict):
-        check_offer(offers, report)
-    elif isinstance(offers, list):
-        for o in offers:
-            if isinstance(o, dict):
-                check_offer(o, report)
+    for o in offers if isinstance(offers, list) else [offers]:
+        if not isinstance(o, dict):
+            continue
+        if "AggregateOffer" in get_types(o):
+            check_aggregate_offer(o, report)
+        else:
+            check_offer(o, report)
 
     # Validate nested AggregateRating.
     rating = obj.get("aggregateRating")
@@ -331,11 +409,51 @@ def check_product(obj: dict, report: BlockReport) -> None:
         check_aggregate_rating(rating, report)
 
 
+def price_specifications(obj: dict) -> list[dict]:
+    """The Offer's priceSpecification nodes (a single object or an array)."""
+    spec = obj.get("priceSpecification")
+    specs = spec if isinstance(spec, list) else [spec]
+    return [s for s in specs if isinstance(s, dict)]
+
+
+def offer_value(obj: dict, name: str) -> Any:
+    """An Offer's price or priceCurrency, read from the Offer itself or,
+    as Google allows, from its priceSpecification."""
+    if obj.get(name) not in (None, ""):
+        return obj[name]
+    for spec in price_specifications(obj):
+        if spec.get(name) not in (None, ""):
+            return spec[name]
+    return None
+
+
+def check_currency(currency: Any, schema_type: str, report: BlockReport) -> None:
+    if currency and not ISO_4217_RE.match(str(currency)):
+        report.findings.append(
+            Finding(
+                severity="high",
+                rule="offer_invalid_currency",
+                message=f"{schema_type} priceCurrency '{currency}' is not a "
+                f"valid ISO 4217 code.",
+                schema_type=schema_type,
+                field="priceCurrency",
+            )
+        )
+
+
 def check_offer(obj: dict, report: BlockReport) -> None:
-    """Validate Offer against Google's required-field requirements."""
-    required = ("price", "priceCurrency", "availability")
-    for f in required:
-        if f not in obj:
+    """Validate Offer against Google's required-field requirements.
+
+    price and priceCurrency may sit on a priceSpecification instead of
+    the Offer itself.
+    """
+    values = {
+        "price": offer_value(obj, "price"),
+        "priceCurrency": offer_value(obj, "priceCurrency"),
+        "availability": obj.get("availability"),
+    }
+    for f, value in values.items():
+        if value in (None, ""):
             report.findings.append(
                 Finding(
                     severity="high",
@@ -346,33 +464,38 @@ def check_offer(obj: dict, report: BlockReport) -> None:
                 )
             )
 
-    currency = obj.get("priceCurrency")
-    if currency and not ISO_4217_RE.match(str(currency)):
-        report.findings.append(
-            Finding(
-                severity="high",
-                rule="offer_invalid_currency",
-                message=f"Offer priceCurrency '{currency}' is not a "
-                f"valid ISO 4217 code.",
-                schema_type="Offer",
-                field="priceCurrency",
-            )
-        )
+    check_currency(values["priceCurrency"], "Offer", report)
 
-    availability = obj.get("availability")
-    if availability and str(availability).rsplit("/", 1)[-1] not in VALID_AVAILABILITY_NAMES:
+    availability = values["availability"]
+    if availability and type_name(availability) not in VALID_AVAILABILITY_NAMES:
         report.findings.append(
             Finding(
                 severity="medium",
                 rule="offer_unknown_availability",
                 message=f"Offer availability '{availability}' is not in "
                 f"the Schema.org enumeration. Use one of: "
-                f"InStock, OutOfStock, PreOrder, BackOrder, SoldOut, "
-                f"Discontinued, LimitedAvailability.",
+                f"{', '.join(sorted(VALID_AVAILABILITY_NAMES))}.",
                 schema_type="Offer",
                 field="availability",
             )
         )
+
+
+def check_aggregate_offer(obj: dict, report: BlockReport) -> None:
+    """Validate AggregateOffer: a price range across sellers, with
+    lowPrice instead of price and no availability of its own."""
+    for f in ("lowPrice", "priceCurrency"):
+        if obj.get(f) in (None, ""):
+            report.findings.append(
+                Finding(
+                    severity="high",
+                    rule=f"aggregate_offer_missing_{f}",
+                    message=f"AggregateOffer is missing required '{f}' field.",
+                    schema_type="AggregateOffer",
+                    field=f,
+                )
+            )
+    check_currency(obj.get("priceCurrency"), "AggregateOffer", report)
 
 
 def check_aggregate_rating(obj: dict, report: BlockReport) -> None:
@@ -463,10 +586,15 @@ def check_breadcrumb_list(obj: dict, report: BlockReport) -> None:
         return
 
     seen_positions = set()
+    last = len(items) - 1
     for i, item in enumerate(items):
         if not isinstance(item, dict):
             continue
         pos = item.get("position")
+        # Positions are compared as text, so 1 and "1" are duplicates and
+        # an object or array value cannot crash the set lookup.
+        key = json.dumps(pos, sort_keys=True) if isinstance(pos, (dict, list)) else str(pos).strip()
+        target = item.get("item")
         if pos is None:
             report.findings.append(
                 Finding(
@@ -477,7 +605,17 @@ def check_breadcrumb_list(obj: dict, report: BlockReport) -> None:
                     schema_type="ListItem",
                 )
             )
-        elif pos in seen_positions:
+        elif isinstance(pos, bool) or not re.fullmatch(r"[1-9]\d*", key):
+            report.findings.append(
+                Finding(
+                    severity="high",
+                    rule="breadcrumb_invalid_position",
+                    message=f"BreadcrumbList item at index {i} has position "
+                    f"{pos!r}; position must be a positive integer.",
+                    schema_type="ListItem",
+                )
+            )
+        elif key in seen_positions:
             report.findings.append(
                 Finding(
                     severity="high",
@@ -486,9 +624,23 @@ def check_breadcrumb_list(obj: dict, report: BlockReport) -> None:
                     schema_type="ListItem",
                 )
             )
-        seen_positions.add(pos)
+        seen_positions.add(key)
 
-        if not item.get("name"):
+        # Google requires item (the crumb's URL) on every crumb but the
+        # last, and accepts the name from an item object.
+        if not target and i != last:
+            report.findings.append(
+                Finding(
+                    severity="high",
+                    rule="breadcrumb_item_missing_item",
+                    message=f"BreadcrumbList item at position {pos} is "
+                    "missing 'item' (the crumb's URL). Only the last "
+                    "crumb may omit it.",
+                    schema_type="ListItem",
+                )
+            )
+
+        if not item.get("name") and not (isinstance(target, dict) and target.get("name")):
             report.findings.append(
                 Finding(
                     severity="high",
@@ -623,18 +775,15 @@ LOCAL_BUSINESS_SUBTYPES = {
 
 ARTICLE_TYPES = {"Article", "NewsArticle", "BlogPosting", "TechArticle"}
 
+# Types that earn a rich result in their own right and so are validated
+# wherever they appear, including nested (a Product in an ItemList, a
+# VideoObject inside an Article). Supporting types such as Organization
+# (an Article's publisher) or Offer (validated by its Product) are only
+# validated at the top level.
+NESTED_RICH_RESULT_TYPES = ARTICLE_TYPES | {"Product", "Recipe", "Event", "VideoObject"}
 
-def validate_block(obj: dict, report: BlockReport) -> None:
-    """Run all validation checks for a single JSON-LD object."""
-    schema_type = get_type(obj)
-    report.schema_type = schema_type
 
-    if not schema_type:
-        # No @type, this is unusual but not always wrong.
-        return
-
-    check_deprecated_type(obj, schema_type, report)
-
+def run_validators(obj: dict, schema_type: str, report: BlockReport) -> None:
     if schema_type == "Product":
         check_product(obj, report)
     elif schema_type in ARTICLE_TYPES:
@@ -653,20 +802,48 @@ def validate_block(obj: dict, report: BlockReport) -> None:
         check_video_object(obj, report)
     elif schema_type == "Offer":
         check_offer(obj, report)
+    elif schema_type == "AggregateOffer":
+        check_aggregate_offer(obj, report)
     elif schema_type == "AggregateRating":
         check_aggregate_rating(obj, report)
 
-    # Universal sanitization check.
-    unsafe = find_unsanitized_strings(obj)
-    for path, value in unsafe:
+
+def validate_block(obj: dict, report: BlockReport, nested: bool = False) -> None:
+    """Validate one JSON-LD node, then every typed node nested inside it.
+
+    Every node is checked for deprecated types. Top-level nodes get every
+    validator for each of their @type values; nested nodes only those in
+    NESTED_RICH_RESULT_TYPES.
+    """
+    types = get_types(obj)
+    if not nested:
+        report.schema_types.extend(types)
+        if report.schema_type is None and types:
+            report.schema_type = types[0]
+
+    for schema_type in types:
+        check_deprecated_type(schema_type, report)
+        if not nested or schema_type in NESTED_RICH_RESULT_TYPES:
+            run_validators(obj, schema_type, report)
+
+    for value in obj.values():
+        for child in value if isinstance(value, list) else [value]:
+            if isinstance(child, dict):
+                validate_block(child, report, nested=True)
+
+
+def check_sanitization(parsed: Any, raw: str, report: BlockReport) -> None:
+    """Flag string values whose script markup is unescaped in the page source."""
+    for path, _value in find_unsanitized_strings(parsed, raw):
         report.findings.append(
             Finding(
                 severity="high",
                 rule="unsanitized_user_content",
                 message=f"Field '{path}' contains script-tag-like markup "
-                f"that has not been escaped. This is the XSS pattern from "
-                f"Failure Mode 8. Sanitize by escaping < as \\u003c.",
-                schema_type=schema_type,
+                f"that is not escaped in the page source. This is the XSS "
+                f"pattern from Failure Mode 8. Sanitize by escaping < as "
+                f"\\u003c when serializing.",
+                schema_type=report.schema_type,
                 field=path,
             )
         )
@@ -676,14 +853,19 @@ def audit(url: str) -> PageReport:
     """Run the full audit for a URL."""
     report = PageReport(url=url)
     try:
-        status, body = fetch(url)
-        report.status_code = status
-        report.fetched = True
-    except Exception as exc:
+        page = fetch(url)
+    except requests.RequestException as exc:
         report.error = str(exc)
         return report
+    report.status_code = page.status
+    report.final_url = page.url
+    if page.status >= 400:
+        # An error page's markup is not what Google indexes.
+        report.error = f"HTTP {page.status}"
+        return report
+    report.fetched = True
 
-    raw_blocks = extract_jsonld_blocks(body)
+    raw_blocks = extract_jsonld_blocks(page.body, page.charset)
     report.block_count = len(raw_blocks)
 
     for index, raw in raw_blocks:
@@ -707,14 +889,44 @@ def audit(url: str) -> PageReport:
         for obj in flat:
             if isinstance(obj, dict):
                 validate_block(obj, block_report)
+        check_sanitization(parsed, raw, block_report)
 
         report.blocks.append(block_report)
 
     return report
 
 
+def read_urls(path: str) -> list[str]:
+    """URLs from a newline-separated file; blanks and # comments skipped."""
+    text = Path(path).read_text(encoding="utf-8")
+    return [
+        line.strip()
+        for line in text.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+
+
+def status_label(report: PageReport) -> str:
+    """OK, FAIL (high findings), or ERROR (not audited)."""
+    if not report.fetched:
+        return "ERROR"
+    return "FAIL" if report.to_dict()["counts"]["high"] else "OK"
+
+
+def exit_code(reports: list[PageReport]) -> int:
+    """1 if any high finding, else 2 if any URL was not audited, else 0."""
+    labels = [status_label(r) for r in reports]
+    if "FAIL" in labels:
+        return 1
+    if "ERROR" in labels:
+        return 2
+    return 0
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--url", help="Single URL to audit.")
     source.add_argument(
@@ -730,39 +942,34 @@ def main() -> int:
     if args.url:
         urls = [args.url]
     else:
-        urls = [
-            line.strip()
-            for line in Path(args.urls_file).read_text().splitlines()
-            if line.strip() and not line.strip().startswith("#")
-        ]
+        try:
+            urls = read_urls(args.urls_file)
+        except (OSError, UnicodeDecodeError) as exc:
+            parser.error(f"cannot read --urls-file {args.urls_file}: {exc}")
+        if not urls:
+            parser.error(f"--urls-file {args.urls_file} lists no URLs")
 
     reports = []
     for url in urls:
         report = audit(url)
         reports.append(report)
         counts = report.to_dict()["counts"]
-        status = "OK" if counts["high"] == 0 else "FAIL"
-        print(
-            f"{status}\t{url}\tblocks={report.block_count} "
-            f"h={counts['high']} m={counts['medium']} l={counts['low']}",
-            file=sys.stderr,
+        detail = f"error={report.error}" if report.error else (
+            f"blocks={report.block_count} "
+            f"h={counts['high']} m={counts['medium']} l={counts['low']}"
         )
+        print(f"{status_label(report)}\t{url}\t{detail}", file=sys.stderr)
 
+    dicts = [r.to_dict() for r in reports]
     out = {
-        "reports": [r.to_dict() for r in reports],
+        "reports": dicts,
         "summary": {
             "urls_audited": len(reports),
             "urls_fetched": sum(1 for r in reports if r.fetched),
             "blocks_total": sum(r.block_count for r in reports),
-            "high_severity_total": sum(
-                r.to_dict()["counts"]["high"] for r in reports
-            ),
-            "medium_severity_total": sum(
-                r.to_dict()["counts"]["medium"] for r in reports
-            ),
-            "low_severity_total": sum(
-                r.to_dict()["counts"]["low"] for r in reports
-            ),
+            "high_severity_total": sum(d["counts"]["high"] for d in dicts),
+            "medium_severity_total": sum(d["counts"]["medium"] for d in dicts),
+            "low_severity_total": sum(d["counts"]["low"] for d in dicts),
         },
     }
 
@@ -773,7 +980,7 @@ def main() -> int:
     else:
         print(output_text)
 
-    return 1 if out["summary"]["high_severity_total"] > 0 else 0
+    return exit_code(reports)
 
 
 if __name__ == "__main__":
