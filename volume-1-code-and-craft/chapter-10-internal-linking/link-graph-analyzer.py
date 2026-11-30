@@ -7,14 +7,31 @@ export CSV, compute the structural metrics Chapter 10 of SEO for
 Engineers, Volume 1, identifies as actionable, and emit a JSON
 report.
 
-The crawl export CSV must have at least two columns, 'source' and
-'destination'. An 'anchor' column is read if present but is not
-required.
+The crawl export CSV must have a source column ('source_url', or
+'source') and a target column ('target_url', or 'destination').
+Header names are matched case-insensitively and a UTF-8 byte-order
+mark is ignored, so a Screaming Frog "All Inlinks" export (Source,
+Destination) works as exported; when the export has a Type column,
+only Hyperlink rows are kept. An 'anchor' column is read if present
+but is not required.
+
+URLs are normalized before they become graph nodes: the fragment is
+dropped (/p#reviews is /p), and the scheme and host are lowercased
+with any default port removed. Links whose source or target is on a
+different host than --homepage are left out of the graph and counted
+in external_links_ignored. A page's link to itself does not count as
+an inbound link, so it cannot hide an orphan.
 
 Optionally cross-reference the graph against a sitemap to find pages
 that exist in the sitemap but have no inbound internal links in the
 crawl. These are sitemap-only orphans, a common engineering failure
 described in Chapter 10.
+
+Exit codes: 0 no orphan or reachability problems, 1 at least one page
+at risk (zero inbound links, unreachable from the homepage, or listed
+in the sitemap but absent from the crawl), 2 usage or input error,
+including a homepage that is not in the crawl graph and a sitemap that
+cannot be read.
 
 Usage:
     python link-graph-analyzer.py --crawl crawl-export.csv \\
@@ -40,11 +57,13 @@ from __future__ import annotations
 
 import argparse
 import csv
+import gzip
 import json
 import sys
 from collections import Counter
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 import networkx as nx
 import requests
@@ -57,9 +76,62 @@ USER_AGENT = (
 )
 
 DEPTH_WARN_THRESHOLD = 3  # Chapter 10's conventional warning threshold
+MAX_SITEMAP_DEPTH = 10
+DEFAULT_PORTS = {"http": 80, "https": 443}
+
+SOURCE_COLUMNS = ("source_url", "source")
+TARGET_COLUMNS = ("target_url", "destination")
 
 
-def build_graph(crawl_export_path: Path) -> nx.DiGraph:
+class InputError(Exception):
+    """A crawl export or sitemap the analysis cannot use."""
+
+
+def normalize_url(url: str) -> str:
+    """The form a URL takes as a graph node.
+
+    The fragment is dropped, since /p#reviews and /p are one page to a
+    crawler, and the scheme and host are lowercased with a default port
+    removed. Path, query, and trailing slash are kept as they are: they
+    can name different pages.
+    """
+    url = url.strip()
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return url
+    if not parts.scheme or not parts.netloc:
+        return url.split("#", 1)[0]
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    if ":" in host:  # IPv6 literal
+        host = f"[{host}]"
+    netloc = host if port in (None, DEFAULT_PORTS.get(scheme)) else f"{host}:{port}"
+    if parts.username or parts.password:
+        netloc = f"{parts.netloc.rsplit('@', 1)[0]}@{netloc}"
+    return urlunsplit((scheme, netloc, parts.path, parts.query, ""))
+
+
+def url_host(url: str) -> str:
+    """Lowercased host of a URL, with any non-default port; '' if none."""
+    try:
+        return urlsplit(normalize_url(url)).netloc.rsplit("@", 1)[-1]
+    except ValueError:
+        return ""
+
+
+def _column(fields: dict[str, str], names: tuple[str, ...], what: str, found: list[str]) -> str:
+    for name in names:
+        if name in fields:
+            return fields[name]
+    raise InputError(
+        f"Crawl export must have a {' or '.join(repr(n) for n in names)} "
+        f"{what} column (any case). Found columns: {found}"
+    )
+
+
+def build_graph(crawl_export_path: Path, homepage: str | None = None) -> nx.DiGraph:
     """
     Build a directed graph from a crawler export CSV.
 
@@ -72,51 +144,64 @@ def build_graph(crawl_export_path: Path) -> nx.DiGraph:
     The ``source_url`` / ``target_url`` convention matches the column
     names used by Chapter 4's link-graph-audit script, so a single
     crawl export feeds both tools.
+
+    Column names are matched case-insensitively and a byte-order mark
+    is ignored (Screaming Frog writes both). When a ``type`` column is
+    present, as in Screaming Frog's All Inlinks export, only rows of
+    type Hyperlink are links between pages; image, CSS, and script
+    references are skipped.
+
+    URLs are normalized with :func:`normalize_url`. When ``homepage`` is
+    given, links with either end on another host are skipped and counted
+    in the graph's ``external_links_ignored`` attribute.
     """
     g = nx.DiGraph()
+    g.graph["external_links_ignored"] = 0
+    g.graph["non_hyperlink_rows_ignored"] = 0
+    site_host = url_host(homepage) if homepage else None
 
-    with open(crawl_export_path, "r", encoding="utf-8") as f:
+    with open(crawl_export_path, encoding="utf-8-sig", newline="") as f:
         reader = csv.DictReader(f)
-        fields = set(reader.fieldnames or [])
-
-        # Pick the source column. Prefer the canonical name; accept
-        # the legacy alias.
-        if "source_url" in fields:
-            source_col = "source_url"
-        elif "source" in fields:
-            source_col = "source"
-        else:
-            raise ValueError(
-                "Crawl export must have a 'source_url' (or legacy "
-                f"'source') column. Found columns: {reader.fieldnames}"
-            )
-
-        # Same for the target column.
-        if "target_url" in fields:
-            target_col = "target_url"
-        elif "destination" in fields:
-            target_col = "destination"
-        else:
-            raise ValueError(
-                "Crawl export must have a 'target_url' (or legacy "
-                f"'destination') column. Found columns: {reader.fieldnames}"
-            )
+        found = list(reader.fieldnames or [])
+        fields = {name.strip().lower(): name for name in found}
+        source_col = _column(fields, SOURCE_COLUMNS, "source", found)
+        target_col = _column(fields, TARGET_COLUMNS, "target", found)
+        type_col = fields.get("type")
+        anchor_col = fields.get("anchor")
 
         for row in reader:
             source = (row.get(source_col) or "").strip()
             destination = (row.get(target_col) or "").strip()
             if not source or not destination:
                 continue
-            anchor = (row.get("anchor") or "").strip()
+            if type_col and (row.get(type_col) or "").strip().lower() not in ("", "hyperlink"):
+                g.graph["non_hyperlink_rows_ignored"] += 1
+                continue
+            source, destination = normalize_url(source), normalize_url(destination)
+            if site_host and (url_host(source) != site_host or url_host(destination) != site_host):
+                g.graph["external_links_ignored"] += 1
+                continue
+            anchor = (row.get(anchor_col) or "").strip() if anchor_col else ""
             g.add_edge(source, destination, anchor=anchor)
 
     return g
+
+
+def inbound_from_others(g: nx.DiGraph, node: str) -> int:
+    """In-degree without the node's links to itself."""
+    return sum(1 for src in g.predecessors(node) if src != node)
+
+
+def _local(tag: Any) -> str:
+    """An element's tag without its namespace."""
+    return tag.rsplit("}", 1)[-1] if isinstance(tag, str) else ""
 
 
 def parse_sitemap(
     sitemap_url: str,
     _seen: set[str] | None = None,
     _depth: int = 0,
+    errors: list[str] | None = None,
 ) -> set[str]:
     """Parse a sitemap or sitemap index, return the union of URLs.
 
@@ -124,16 +209,30 @@ def parse_sitemap(
     recursively. ``_seen`` tracks already-fetched sitemap URLs and
     ``_depth`` bounds the nesting so a self-referential or deeply
     cyclic index cannot recurse forever.
+
+    Elements are matched by local name, so a sitemap that omits the
+    sitemaps.org namespace still parses, and gzip-compressed sitemaps
+    (sitemap.xml.gz) are decompressed. The top-level sitemap failing to
+    load raises InputError; a child sitemap that fails is skipped and
+    described in ``errors``, so the diff is still produced but marked
+    incomplete.
     """
     if _seen is None:
         _seen = set()
+    if errors is None:
+        errors = []
 
-    MAX_SITEMAP_DEPTH = 10
     if _depth > MAX_SITEMAP_DEPTH or sitemap_url in _seen:
         return set()
     _seen.add(sitemap_url)
 
-    urls: set[str] = set()
+    def fail(message: str) -> set[str]:
+        if _depth == 0:
+            raise InputError(message)
+        errors.append(message)
+        print(f"WARN: {message}", file=sys.stderr)
+        return set()
+
     try:
         response = requests.get(
             sitemap_url,
@@ -141,12 +240,15 @@ def parse_sitemap(
             headers={"User-Agent": USER_AGENT},
         )
         response.raise_for_status()
-    except Exception as exc:
-        print(
-            f"WARN: failed to fetch sitemap {sitemap_url}: {exc}",
-            file=sys.stderr,
-        )
-        return urls
+    except requests.RequestException as exc:
+        return fail(f"failed to fetch sitemap {sitemap_url}: {exc}")
+
+    content = response.content
+    if content[:2] == b"\x1f\x8b":
+        try:
+            content = gzip.decompress(content)
+        except OSError as exc:
+            return fail(f"failed to decompress sitemap {sitemap_url}: {exc}")
 
     try:
         # Sitemaps come from arbitrary, possibly untrusted URLs. Disable
@@ -155,28 +257,28 @@ def parse_sitemap(
         parser = etree.XMLParser(
             resolve_entities=False, no_network=True, dtd_validation=False
         )
-        root = etree.fromstring(response.content, parser=parser)
-    except Exception as exc:
-        print(
-            f"WARN: failed to parse sitemap {sitemap_url}: {exc}",
-            file=sys.stderr,
-        )
-        return urls
+        root = etree.fromstring(content, parser=parser)
+    except etree.XMLSyntaxError as exc:
+        return fail(f"failed to parse sitemap {sitemap_url}: {exc}")
 
-    ns = {"sm": "http://www.sitemaps.org/schemas/sitemap/0.9"}
+    def locs(entry: str) -> list[str]:
+        return [
+            loc.text.strip()
+            for child in root
+            if _local(child.tag) == entry
+            for loc in child
+            if _local(loc.tag) == "loc" and loc.text and loc.text.strip()
+        ]
 
-    if root.tag.endswith("sitemapindex"):
-        for child in root.findall("sm:sitemap", ns):
-            loc = child.find("sm:loc", ns)
-            if loc is not None and loc.text:
-                urls |= parse_sitemap(loc.text.strip(), _seen, _depth + 1)
-        return urls
-
-    for child in root.findall("sm:url", ns):
-        loc = child.find("sm:loc", ns)
-        if loc is not None and loc.text:
-            urls.add(loc.text.strip())
-
+    urls: set[str] = set()
+    kind = _local(root.tag)
+    if kind == "sitemapindex":
+        for child_url in locs("sitemap"):
+            urls |= parse_sitemap(child_url, _seen, _depth + 1, errors)
+    elif kind == "urlset":
+        urls = {normalize_url(u) for u in locs("url")}
+    else:
+        return fail(f"{sitemap_url} is not a sitemap (root element <{kind}>)")
     return urls
 
 
@@ -196,7 +298,10 @@ def depth_distribution(depths: dict[str, int]) -> dict[str, int]:
             buckets["4"] += 1
         else:
             buckets["5+"] += 1
-    return dict(buckets)
+    # Fixed order, shallow to deep: the BFS result's iteration order is
+    # not guaranteed, and the HTML report draws the buckets in this order.
+    order = ["0 (homepage)", "1", "2", "3", "4", "5+"]
+    return {key: buckets[key] for key in order if buckets[key]}
 
 
 def resolve_homepage(g: nx.DiGraph, homepage: str) -> str:
@@ -227,14 +332,16 @@ def analyze(
 ) -> dict[str, Any]:
     """Run the full Chapter 10 analysis suite."""
     requested_homepage = homepage
-    homepage = resolve_homepage(g, homepage)
+    homepage = resolve_homepage(g, normalize_url(homepage))
     report: dict[str, Any] = {
         "homepage": homepage,
         "total_pages_in_graph": g.number_of_nodes(),
         "total_internal_links": g.number_of_edges(),
         "homepage_present_in_graph": homepage in g,
+        "external_links_ignored": g.graph.get("external_links_ignored", 0),
+        "non_hyperlink_rows_ignored": g.graph.get("non_hyperlink_rows_ignored", 0),
     }
-    if homepage != requested_homepage:
+    if homepage != normalize_url(requested_homepage):
         report["homepage_requested"] = requested_homepage
         report["homepage_note"] = (
             "Requested homepage was not an exact node; matched by "
@@ -247,10 +354,12 @@ def analyze(
     unreachable: list[str] = []
     sitemap_only: list[str] = []
 
-    # Orphans by graph definition, nodes with zero in-degree.
+    # Orphans by graph definition: no inbound link from another page. A
+    # page's link to itself (a logo or breadcrumb on its own page) does
+    # not make it discoverable.
     orphans_zero_inbound = sorted(
         n for n in g.nodes()
-        if g.in_degree(n) == 0 and n != homepage
+        if inbound_from_others(g, n) == 0 and n != homepage
     )
     report["orphans_zero_inbound_count"] = len(orphans_zero_inbound)
     report["orphans_zero_inbound"] = orphans_zero_inbound[:200]  # cap for sanity
@@ -291,11 +400,14 @@ def analyze(
             ],
         }
 
-        # Percentage of indexable pages at or below depth 3.
+        # Share of all pages in the graph at or below depth 3. Pages the
+        # homepage cannot reach are infinitely deep, so they count in
+        # the denominator: 2 reachable pages out of 1,000 is not 100%.
         pages_at_or_below_3 = sum(1 for d in depth_values if d <= 3)
+        report["pages_at_or_below_depth_3"] = pages_at_or_below_3
         report["percent_at_or_below_depth_3"] = (
-            round(100 * pages_at_or_below_3 / len(depth_values), 2)
-            if depth_values
+            round(100 * pages_at_or_below_3 / g.number_of_nodes(), 2)
+            if g.number_of_nodes()
             else 0
         )
     else:
@@ -317,6 +429,7 @@ def analyze(
 
     # Sitemap-vs-graph diff if a sitemap was provided.
     if sitemap_urls is not None:
+        sitemap_urls = {normalize_url(u) for u in sitemap_urls}
         graph_nodes = set(g.nodes())
         sitemap_only = sorted(sitemap_urls - graph_nodes)
         graph_only = sorted(graph_nodes - sitemap_urls)
@@ -512,8 +625,12 @@ $("subline").textContent =
   (DATA.top_pages_by_pagerank ? " · PageRank computed" : "");
 
 function shortUrl(u) {
-  let path = HOST && u.startsWith(HOST) ? u.slice(HOST.length) : u;
+  // Only strip HOST when it is the whole origin, so https://e.com does
+  // not shorten https://e.com.evil.net/x.
+  const onHost = HOST && u.startsWith(HOST) && /^([/?#]|$)/.test(u.slice(HOST.length));
+  let path = onHost ? u.slice(HOST.length) : u;
   try { path = decodeURI(path); } catch (e) {}
+  if (!onHost) return esc(path);
   if (path === "" || path === "/") return '<span class="host">' + esc(HOST) + '</span>/';
   return '<span class="host">…</span>' + esc(path);
 }
@@ -605,7 +722,7 @@ if (homePresent && dist && Object.keys(dist).length) {
 /* ---- reachability ---- */
 const total = DATA.total_pages_in_graph || 0;
 const pct = homePresent ? (DATA.percent_at_or_below_depth_3 ?? 0) : 0;
-const within3 = Math.round(total * pct / 100);
+const within3 = DATA.pages_at_or_below_depth_3 ?? Math.round(total * pct / 100);
 const orphans = DATA.orphans_zero_inbound_count || 0;
 const unreach = DATA.unreachable_from_homepage_count || 0;
 $("reachBody").innerHTML =
@@ -706,12 +823,29 @@ def render_html_report(report: dict[str, Any]) -> str:
     return HTML_TEMPLATE.replace("__REPORT_DATA__", data_json)
 
 
+def exit_code(report: dict[str, Any]) -> int:
+    """0 healthy, 1 pages at risk, 2 depth analysis impossible."""
+    if not report.get("homepage_present_in_graph"):
+        return 2
+    return 1 if report.get("total_at_risk_count", 0) > 0 else 0
+
+
+def positive_int(value: str) -> int:
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be 1 or more")
+    return number
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     parser.add_argument(
         "--crawl",
         required=True,
-        help="Path to a crawl export CSV with 'source' and 'destination' columns.",
+        help="Path to a crawl export CSV with source_url and target_url "
+        "(or Source and Destination) columns.",
     )
     parser.add_argument(
         "--homepage",
@@ -730,7 +864,7 @@ def main() -> int:
     )
     parser.add_argument(
         "--top-n",
-        type=int,
+        type=positive_int,
         default=20,
         help="Number of top pages to include in by-inlinks, by-outlinks, by-PageRank rankings.",
     )
@@ -748,21 +882,31 @@ def main() -> int:
     args = parser.parse_args()
 
     crawl_path = Path(args.crawl)
-    if not crawl_path.exists():
+    if not crawl_path.is_file():
         print(f"FATAL: crawl file not found, {crawl_path}", file=sys.stderr)
         return 2
 
     print(f"Building graph from {crawl_path}...", file=sys.stderr)
-    g = build_graph(crawl_path)
+    try:
+        g = build_graph(crawl_path, homepage=args.homepage)
+    except (InputError, OSError, UnicodeDecodeError, csv.Error) as exc:
+        print(f"FATAL: cannot read crawl export: {exc}", file=sys.stderr)
+        return 2
     print(
-        f"Graph built, {g.number_of_nodes()} nodes, {g.number_of_edges()} edges.",
+        f"Graph built, {g.number_of_nodes()} nodes, {g.number_of_edges()} edges"
+        f" ({g.graph['external_links_ignored']} off-host links ignored).",
         file=sys.stderr,
     )
 
     sitemap_urls: set[str] | None = None
+    sitemap_errors: list[str] = []
     if args.sitemap:
         print(f"Fetching sitemap from {args.sitemap}...", file=sys.stderr)
-        sitemap_urls = parse_sitemap(args.sitemap)
+        try:
+            sitemap_urls = parse_sitemap(args.sitemap, errors=sitemap_errors)
+        except InputError as exc:
+            print(f"FATAL: {exc}", file=sys.stderr)
+            return 2
         print(f"Sitemap loaded, {len(sitemap_urls)} URLs.", file=sys.stderr)
 
     report = analyze(
@@ -772,6 +916,8 @@ def main() -> int:
         compute_pagerank=args.pagerank,
         top_n=args.top_n,
     )
+    if sitemap_errors:
+        report["sitemap_diff"]["errors"] = sitemap_errors
 
     output_text = json.dumps(report, indent=2)
     if args.output:
@@ -784,13 +930,14 @@ def main() -> int:
         Path(args.html).write_text(render_html_report(report), encoding="utf-8")
         print(f"Visualization written to {args.html}", file=sys.stderr)
 
-    # Heuristic exit code, fail if any orphan-or-depth signal is severe.
-    severe = False
-    if report.get("orphans_zero_inbound_count", 0) > 0:
-        severe = True
-    if report.get("unreachable_from_homepage_count", 0) > 0:
-        severe = True
-    return 1 if severe else 0
+    code = exit_code(report)
+    if code == 2:
+        print(
+            f"FATAL: homepage {args.homepage} is not a node in the crawl graph; "
+            "depth and reachability were not analyzed.",
+            file=sys.stderr,
+        )
+    return code
 
 
 if __name__ == "__main__":
