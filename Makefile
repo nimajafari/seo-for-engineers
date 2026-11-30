@@ -66,6 +66,7 @@ SH_CHAPTERS := \
   chapter-01-crawling \
   chapter-02-rendering \
   chapter-08-head-management \
+  chapter-10-internal-linking \
   chapter-15-robots-txt
 
 .DEFAULT_GOAL := help
