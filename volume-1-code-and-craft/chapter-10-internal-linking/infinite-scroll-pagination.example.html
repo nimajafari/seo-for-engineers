@@ -99,34 +99,61 @@
       productList.after(sentinel);
 
       let nextPage = 2;
+      let loading = false;
       const totalPages = Number(productList.dataset.totalPages) || 1;
 
-      const observer = new IntersectionObserver(async (entries) => {
-        if (!entries[0].isIntersecting || nextPage > totalPages) return;
+      async function loadNextPage() {
+        // One request at a time: without this guard, two intersection
+        // callbacks during a fast scroll both fetch the same page.
+        if (loading || nextPage > totalPages) return;
+        loading = true;
+        try {
+          const response = await fetch(
+            `/api/category/keyboards?page=${nextPage}`,
+            { headers: { Accept: 'application/json' } },
+          );
+          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+          const data = await response.json();
 
-        const response = await fetch(
-          `/api/category/keyboards?page=${nextPage}`,
-          { headers: { Accept: 'application/json' } },
-        );
-        const data = await response.json();
-
-        data.products.forEach((product) => {
           productList.insertAdjacentHTML(
             'beforeend',
-            renderProductCard(product),
+            data.products.map(renderProductCard).join(''),
           );
-        });
 
-        // Update the address bar without a page reload so the user
-        // (and any subsequent reload or share) lands on the deepest
-        // page they actually scrolled to.
-        history.pushState(
-          { page: nextPage },
-          '',
-          `/category/keyboards?page=${nextPage}`,
-        );
+          // Update the address bar without a page reload so the user
+          // (and any subsequent reload or share) lands on the deepest
+          // page they actually scrolled to.
+          history.pushState(
+            { page: nextPage },
+            '',
+            `/category/keyboards?page=${nextPage}`,
+          );
+          nextPage++;
+        } catch (err) {
+          // Fall back to the static links rather than leaving the
+          // user at a dead end.
+          observer.disconnect();
+          paginationNav.style.display = '';
+          console.error('Infinite scroll stopped:', err);
+          return;
+        } finally {
+          loading = false;
+        }
 
-        nextPage++;
+        if (nextPage > totalPages) {
+          observer.disconnect();
+          return;
+        }
+        // IntersectionObserver only reports changes. If the new page
+        // was short and the sentinel is still in view, no callback
+        // would come and scrolling would stall; observing again
+        // delivers a fresh entry for the sentinel's current state.
+        observer.unobserve(sentinel);
+        observer.observe(sentinel);
+      }
+
+      const observer = new IntersectionObserver((entries) => {
+        if (entries[0].isIntersecting) loadNextPage();
       }, { rootMargin: '200px' });
 
       observer.observe(sentinel);

@@ -7,11 +7,19 @@
 // query parameter so the canonical landing form is /category, not
 // /category?page=1.
 //
-// Why numbered (not just prev/next). Numbered links reduce the
-// effective click depth of paginated content from O(n) to O(log n).
-// Googlebot following only prev/next must walk every page in the
-// sequence to reach deep content; numbered links give the crawler
-// direct paths to first, last, and a window around the current page.
+// Why numbered (not just prev/next). Googlebot following only
+// prev/next must walk every page in the sequence to reach deep
+// content, so page n sits n - 1 clicks from page 1. Numbered links
+// give the crawler direct paths to first, last, and a window around
+// the current page: with a window of 2, each click can move two pages
+// from either end, which cuts the deepest page to roughly a quarter of
+// the series length. For long series, link to a few more pages (every
+// 10th, say) to cut it further.
+//
+// A one-page gap is rendered as the page link itself rather than an
+// ellipsis, since an ellipsis standing in for a single page hides a
+// link for no space saved. A baseUrl that already has a query string
+// (/search?q=boots) gets &page=N, not a second "?".
 //
 // Usage:
 //
@@ -28,7 +36,7 @@
 export interface PaginationProps {
   currentPage: number;
   totalPages: number;
-  /** e.g. "/products/category" — appended with `?page=N` for N > 1 */
+  /** e.g. "/products/category"; gets `?page=N` (or `&page=N`) for N > 1 */
   baseUrl: string;
 }
 
@@ -37,9 +45,11 @@ export function Pagination({
   totalPages,
   baseUrl,
 }: PaginationProps) {
+  if (totalPages < 1) return null;
+
   const getPageUrl = (page: number): string => {
     if (page === 1) return baseUrl;
-    return `${baseUrl}?page=${page}`;
+    return `${baseUrl}${baseUrl.includes('?') ? '&' : '?'}page=${page}`;
   };
 
   /**
@@ -56,11 +66,14 @@ export function Pagination({
     const rangeStart = Math.max(2, currentPage - windowSize);
     const rangeEnd = Math.min(totalPages - 1, currentPage + windowSize);
 
-    if (rangeStart > 2) pages.push('ellipsis');
+    // A gap of exactly one page shows that page, not an ellipsis.
+    if (rangeStart === 3) pages.push(2);
+    else if (rangeStart > 3) pages.push('ellipsis');
     for (let i = rangeStart; i <= rangeEnd; i++) {
       pages.push(i);
     }
-    if (rangeEnd < totalPages - 1) pages.push('ellipsis');
+    if (rangeEnd === totalPages - 2) pages.push(totalPages - 1);
+    else if (rangeEnd < totalPages - 2) pages.push('ellipsis');
 
     if (totalPages > 1) pages.push(totalPages);
 

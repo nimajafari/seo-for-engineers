@@ -5,16 +5,18 @@
   "type": "module",
   "description": "Internal linking diagnostic scripts for Chapter 10 of SEO for Engineers, Volume 1.",
   "scripts": {
-    "check:pagination": "node pagination-crawlability-checker.js"
+    "check:pagination": "node pagination-crawlability-checker.js",
+    "test": "node --test",
+    "typecheck": "tsc -p ."
   },
   "dependencies": {
-    "playwright": "^1.45.0"
+    "playwright": "^1.65.0"
   },
   "devDependencies": {
-    "@types/react": "^18.3.0",
-    "typescript": "^5.4.0"
+    "@types/react": "^19.3.0",
+    "typescript": "^7.0.2"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=20"
   }
 }
