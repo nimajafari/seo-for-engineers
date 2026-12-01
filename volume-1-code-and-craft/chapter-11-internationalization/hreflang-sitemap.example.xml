@@ -14,9 +14,9 @@
        alternate of every other locale URL in the cluster.
     2. Self-reference. Every <url> includes an xhtml:link pointing
        at its own loc.
-    3. ISO 639-1 / ISO 3166-1 Alpha-2 code format. Codes match the
-       allowed shape (language[-region], two-letter components,
-       lowercase) or x-default.
+    3. ISO 639-1 / ISO 3166-1 Alpha-2 codes. Every code is a real
+       language (en, de, fr) with an optional real region (en-us,
+       en-gb), or x-default.
     4. x-default presence. Each cluster includes an x-default
        fallback.
 

@@ -6,11 +6,12 @@ internationalization checks engineers most often need beyond what
 standard crawlers detect. Validating that an hreflang cluster is a
 complete bidirectional graph with correct codes and reachable URLs,
 and verifying that locale URLs serve their content directly without
-locale-adaptive substitution based on request headers.
+locale-adaptive substitution based on the visitor's language.
 
 ## Setup
 
-This chapter has two toolchains, Python and Node.js. From this directory:
+This chapter has two toolchains, Python and Node.js (22.18 or later).
+From this directory:
 
 Python:
 
@@ -26,6 +27,23 @@ npm install
 npx playwright install chromium
 ```
 
+## Tests
+
+The tests run offline. The Python tests serve sitemaps and hreflang
+URLs from a local HTTP server. The Node tests cover the routing
+checker's rules without a browser, the redirect Worker on Node's
+built-in `Request`/`Response`, and the TypeScript variant helper
+through Node's type stripping, so they need no `npm install`.
+
+```bash
+python -m pytest -q    # hreflang-validator.py
+npm test               # locale-routing-checker.js, the Worker, the variant helper
+```
+
+From the repository root, `make test CHAPTER=chapter-11-internationalization`
+runs the Python suite and `make test-js-chapter-11-internationalization`
+the Node suite.
+
 ## Scripts
 
 ### `hreflang-validator.py`
@@ -34,7 +52,7 @@ A Python script that parses sitemap XML (with sitemap-index support)
 and validates the hreflang annotations against the five rules
 Chapter 11 identifies as non-negotiable. The script can also fetch
 each declared hreflang URL to verify that it returns HTTP 200 and is
-not a redirect target.
+not a redirect.
 
 The script runs five validation passes.
 
@@ -42,68 +60,94 @@ The script runs five validation passes.
   a corresponding declaration B → A.
 - **Self-reference.** Every URL must include a hreflang annotation
   pointing to itself.
-- **ISO 639-1 and ISO 3166-1 Alpha-2 code format.** Every hreflang
-  value must match `x-default` or a 2-letter language code with an
-  optional 2-letter region code.
+- **ISO 639-1 and ISO 3166-1 Alpha-2 codes.** Every hreflang value
+  must be `x-default` or a real ISO 639-1 language code, with an
+  optional script subtag (`zh-hant`) and an optional ISO 3166-1
+  Alpha-2 or UN M.49 region (`en-gb`, `es-419`). The codes are
+  checked against the actual lists, so `en-uk` (the UK is `gb`) and
+  `jp` (Japanese is `ja`) are errors with a hint, while `uk`
+  (Ukrainian) is accepted.
 - **x-default presence.** A cluster should include an `x-default`
   annotation. This is recommended rather than required, so it is
-  flagged as a warning rather than an error by default.
-- **Live URL verification (optional).** When `--check-urls` is
-  passed, the script fetches every declared URL and flags
+  a warning by default and an error with `--require-x-default`.
+- **Live URL verification (optional).** With `--check-urls`, the
+  script fetches every declared URL (eight at a time) and flags
   annotations that point to redirects, 404s, or other non-200
-  responses.
+  responses. A URL used only as `x-default` may redirect, because
+  Google documents `x-default` for auto-redirecting locale
+  selectors, so that is a warning.
 
-The script accepts either a local sitemap file path or a remote
-sitemap URL. Sitemap indexes are followed recursively up to a
-configurable depth.
+While parsing, it also reports a page that maps one hreflang code to
+two different URLs (`conflicting_hreflang`) and hrefs that are not
+absolute URLs (`href_not_absolute`).
+
+The script accepts a local sitemap file or a remote sitemap URL.
+Sitemaps may be gzipped (`.xml.gz`) or omit the sitemap namespace.
+Sitemap indexes are followed up to three levels deep.
 
 Usage:
-Validate a local sitemap file
-python hreflang-validator.py --sitemap sitemap.xml
-Fetch and validate a remote sitemap
-python hreflang-validator.py --sitemap https://example.com/sitemap.xml
-Include live URL verification
-python hreflang-validator.py --sitemap https://example.com/sitemap.xml --check-urls
-Treat x-default as required (errors instead of warnings)
-python hreflang-validator.py --sitemap https://example.com/sitemap.xml --require-x-default
-Write a JSON report
-python hreflang-validator.py --sitemap https://example.com/sitemap.xml --output report.json
 
-The script exits non-zero if any high-severity issue is found, so it
-can be wired into CI as a deployment gate on sitemap changes.
+```bash
+# Validate a local sitemap file
+python hreflang-validator.py --sitemap sitemap.xml
+
+# Fetch and validate a remote sitemap (or sitemap index)
+python hreflang-validator.py --sitemap https://example.com/sitemap.xml
+
+# Include live URL verification
+python hreflang-validator.py --sitemap https://example.com/sitemap.xml --check-urls
+
+# Treat a missing x-default as an error instead of a warning
+python hreflang-validator.py --sitemap https://example.com/sitemap.xml --require-x-default
+
+# Write the JSON report to a file instead of stdout
+python hreflang-validator.py --sitemap https://example.com/sitemap.xml --output report.json
+```
+
+A summary goes to stderr and the JSON report to stdout (or the
+`--output` file). Exit codes, for use as a CI gate on sitemap
+changes:
+
+| Code | Meaning |
+|---|---|
+| 0 | No errors (warnings allowed) |
+| 1 | At least one error |
+| 2 | Usage error, the sitemap could not be read, or the only problems are unverified (a child sitemap or live URL could not be fetched) |
 
 ### `locale-routing-checker.js`
 
 A Playwright-based script that verifies the rule Chapter 11
 establishes as the foundation of multilingual SEO. Locale URLs must
 serve their content directly with a 200 status, must not redirect,
-and must not be locale-adaptive based on the `Accept-Language` header
-or IP geolocation.
+and must not adapt to the visitor's language.
 
-For each locale URL the script verifies the following.
+Each URL is loaded three times, as an English, a German, and a
+Japanese visitor. Every probe sets both the `Accept-Language` header
+and the browser locale (`navigator.language`), so both server-side
+and client-side locale detection are exercised. For each locale URL
+the script verifies the following.
 
-- The page returns HTTP 200 without any redirects, regardless of
-  the `Accept-Language` header sent by the client.
-- The page returns the same 200 response for at least three
-  different `Accept-Language` headers (a control header, a
-  conflicting locale header, and a matching locale header), proving
-  the response is not header-adaptive.
-- The rendered DOM's `<html lang>` attribute matches the locale
-  declared in the URL path.
-- The page's `<link rel="canonical">` is self-referencing (canonical
-  equals the request URL), not pointing to another locale.
-- The page has at least one hreflang annotation declaring its own
-  URL (self-referencing hreflang).
-
-The script accepts a list of locale URLs to check. For sites with
-many locales, the URL list is typically generated from the sitemap
-or from a build-time list of supported locales.
+- Every probe gets HTTP 200 with no redirect, either server-side or
+  client-side. Redirects of images or scripts on the page do not
+  count.
+- `<html lang>`, `<title>`, and `<h1>` are the same for every probe,
+  so the response is not locale-adaptive.
+- `<html lang>` is present and matches the declared locale. The
+  locale comes from `--locale`, the `locale` field in the URL file,
+  or else the first path segment (`/de/...`, `/en-gb/...`).
+- The page has one `<link rel="canonical">`, and it points to the
+  request URL, not to another locale.
+- The page has a hreflang annotation pointing to its own URL.
 
 Usage:
-Check a single locale URL
+
+```bash
+# Check a single locale URL
 node locale-routing-checker.js --url https://example.com/de/produkt --locale de
-Check multiple URLs from a JSON file
+
+# Check several URLs listed in a JSON file
 node locale-routing-checker.js --urls urls.json
+```
 
 Where `urls.json` is:
 
@@ -115,7 +159,9 @@ Where `urls.json` is:
 ]
 ```
 
-The script exits non-zero if any high-severity issue is found.
+Progress goes to stderr and the JSON report to stdout. Exit codes:
+0 no high-severity findings, 1 at least one, 2 for a usage error or a
+URL that could not be loaded (when nothing else failed).
 
 ## Reference snippets
 
@@ -124,11 +170,11 @@ The script exits non-zero if any high-severity issue is found.
 A known-good sitemap fixture with four locale variants (`en-us`,
 `en-gb`, `de`, `fr`) plus `x-default`. Every URL declares the full
 bidirectional alternates set, every URL self-references, and every
-code matches the ISO 639-1 / ISO 3166-1 Alpha-2 format. Designed
-to be a clean test input for `hreflang-validator.py` and a
-copy-pasteable starting point for your own sitemap structure.
+code is a valid ISO 639-1 / ISO 3166-1 Alpha-2 code. Designed to be a
+clean test input for `hreflang-validator.py` and a copy-pasteable
+starting point for your own sitemap structure.
 
-Verified to pass the validator with zero errors and zero warnings:
+It passes the validator with zero errors and zero warnings:
 
 ```bash
 python hreflang-validator.py --sitemap hreflang-sitemap.example.xml
@@ -140,22 +186,34 @@ Framework-agnostic TypeScript helper that derives the hreflang
 variant URLs for the current page from `currentPath` +
 `currentLocale`. Works when locale URLs follow a consistent
 pattern (same slug across locales, only the leading locale
-segment changes). For sites that translate slugs per locale, the
-variant mapping must come from the CMS or database — the chapter
-discusses this limitation.
+segment changes). The rest of the path is kept exactly as given,
+trailing slash included, so the current locale's variant matches
+the page's canonical. A path that does not start with the given
+locale throws instead of producing `/en/de/...` URLs. For sites
+that translate slugs per locale, the variant mapping must come from
+the CMS or database; the chapter discusses this limitation. Also
+exports `isSupportedLocale`, a type guard for the `[locale]` route
+segment.
 
 ### `locale-redirect-worker.example.js`
 
 Cloudflare Worker that handles the first-visit locale redirect
-described in the chapter. On any request to a URL without a locale
-prefix, the worker inspects `Accept-Language`, picks the best
-supported locale, and issues a **302** redirect (not 301, because
-the destination varies by user). Requests that already carry a
-locale prefix pass through unchanged, so the redirect never fires
-twice and never creates a loop.
+described in the chapter. On a GET or HEAD request to a URL without a
+locale prefix, the worker reads `Accept-Language`, picks the best
+supported locale (languages marked `q=0` are skipped), and issues a
+**302** redirect (not 301, because the destination varies by user)
+with `Vary: Accept-Language`. Requests that already carry a locale
+prefix pass through unchanged, so the redirect never fires twice
+and never creates a loop. Other methods pass through, so form posts
+keep their body.
+
+`robots.txt`, sitemaps, `/.well-known/`, and any path ending in a
+file extension are never redirected. Crawlers fetch those without
+`Accept-Language`, and a redirect of `/robots.txt` to a missing
+`/en/robots.txt` makes Google treat the site as having no robots.txt.
 
 The supported locale list and locale-neutral path patterns are
-const-exported at the top of the file. Edit those for your site.
+constants at the top of the file. Edit those for your site.
 
 ### `next-app-router-i18n.example.tsx`
 
@@ -165,7 +223,10 @@ a page, and `generateMetadata`. In a real project these would
 live in three separate files (`app/[locale]/layout.tsx`,
 `app/[locale]/product/[slug]/page.tsx`, and that page's
 `generateMetadata`); they are colocated here for readability.
-Imports `generateHreflangVariants` from the sibling helper.
+Imports `generateHreflangVariants` and `isSupportedLocale` from the
+sibling helper, and calls `notFound()` for an unsupported locale
+segment, so `/xx/product/widget` is a 404 rather than a 200 page with
+`<html lang="xx">`.
 
 Uses the async `params: Promise<{ locale: string; slug: string }>`
 shape introduced in Next.js 15, consistent with the App Router
