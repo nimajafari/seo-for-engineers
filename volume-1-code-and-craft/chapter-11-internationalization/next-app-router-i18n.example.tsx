@@ -23,14 +23,19 @@
 //     x-default.
 //   - params is Promise<...> in Next.js 15+. Every locale-aware
 //     function awaits it before reading locale or slug.
+//   - An unsupported locale segment (/xx/product/widget) is a 404,
+//     not a 200 page with <html lang="xx">.
 //
 // Reference: SEO for Engineers, Volume 1, Chapter 11.
 
 import type { Metadata } from "next";
+import { notFound } from "next/navigation";
 import { getTranslations, setRequestLocale } from "next-intl/server";
+import type { ReactNode } from "react";
 import {
-  generateHreflangVariants,
   BASE_URL,
+  generateHreflangVariants,
+  isSupportedLocale,
 } from "./generate-hreflang-variants.example";
 
 interface Product {
@@ -55,10 +60,11 @@ export async function LocaleLayout({
   children,
   params,
 }: {
-  children: React.ReactNode;
+  children: ReactNode;
   params: Promise<{ locale: string }>;
 }) {
   const { locale } = await params;
+  if (!isSupportedLocale(locale)) notFound();
   return (
     <html lang={locale}>
       <body>{children}</body>
@@ -82,6 +88,7 @@ interface ProductPageProps {
 
 export default async function ProductPage({ params }: ProductPageProps) {
   const { locale, slug } = await params;
+  if (!isSupportedLocale(locale)) notFound();
 
   // Pin the request scope so getTranslations resolves the correct
   // message bundle for this locale.
@@ -118,15 +125,19 @@ export async function generateMetadata({
   params,
 }: ProductPageProps): Promise<Metadata> {
   const { locale, slug } = await params;
+  if (!isSupportedLocale(locale)) notFound();
 
   const variants = generateHreflangVariants(
     `/${locale}/product/${slug}`,
     locale,
   );
+  // The canonical is this locale's own variant, so the self-referencing
+  // hreflang and the canonical are always the same string.
+  const own = variants.find((v) => v.locale === locale)!;
 
   return {
     alternates: {
-      canonical: `${BASE_URL}/${locale}/product/${slug}`,
+      canonical: own.url,
       languages: {
         ...Object.fromEntries(variants.map((v) => [v.locale, v.url])),
         "x-default": `${BASE_URL}/product/${slug}`,
