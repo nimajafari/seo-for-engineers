@@ -55,16 +55,25 @@ export interface LocaleVariant {
   url: string;
 }
 
+export type SupportedLocale = (typeof SUPPORTED_LOCALES)[number];
+
+/** Type guard for a [locale] route segment. */
+export function isSupportedLocale(value: string): value is SupportedLocale {
+  return (SUPPORTED_LOCALES as readonly string[]).includes(value);
+}
+
 /**
  * Derive the full set of hreflang variant URLs for the current page.
+ *
+ * The rest of the path is kept exactly as given, trailing slash
+ * included, so the variant for currentLocale is the page's own URL and
+ * matches its canonical. Pass the path without a query string.
  *
  * @param currentPath    The full request path including the leading
  *                       locale segment, e.g. "/de/product/widget".
  * @param currentLocale  The locale segment of currentPath, e.g. "de".
- *                       Must match the locale prefix in currentPath
- *                       exactly; otherwise the prefix-strip step is
- *                       a no-op and every variant URL repeats the
- *                       original locale segment.
+ *                       Throws if currentPath does not start with it,
+ *                       rather than emitting /en/de/... URLs.
  * @param availableLocales  Locales to emit variants for. Defaults to
  *                          SUPPORTED_LOCALES. Pass a subset when a
  *                          page is only published in some locales.
@@ -74,18 +83,16 @@ export function generateHreflangVariants(
   currentLocale: string,
   availableLocales: readonly string[] = SUPPORTED_LOCALES,
 ): LocaleVariant[] {
-  // Escape currentLocale so a locale containing regex metacharacters
-  // (none of the SUPPORTED_LOCALES do today, but it is defensive
-  // against future additions or caller error) cannot break the
-  // pattern.
-  const escaped = currentLocale.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const pathWithoutLocale = currentPath.replace(
-    new RegExp(`^/${escaped}(/|$)`),
-    "/",
-  );
+  const prefix = `/${currentLocale}`;
+  const rest = currentPath.slice(prefix.length);
+  if (!currentPath.startsWith(prefix) || (rest !== "" && !rest.startsWith("/"))) {
+    throw new Error(
+      `generateHreflangVariants: "${currentPath}" does not start with the locale segment "${prefix}"`,
+    );
+  }
 
   return availableLocales.map((locale) => ({
     locale,
-    url: `${BASE_URL}/${locale}${pathWithoutLocale}`.replace(/\/$/, ""),
+    url: `${BASE_URL}/${locale}${rest}`,
   }));
 }
