@@ -38,24 +38,39 @@ const DEFAULT_LOCALE = "en";
 
 // Paths that should never be locale-redirected. Add to taste for
 // your application (static assets, health checks, API routes, etc.).
-const LOCALE_NEUTRAL_PATHS = [/^\/api\//, /^\/_next\//, /^\/static\//];
+// robots.txt and the sitemaps matter most: crawlers request them with
+// no Accept-Language, and a redirect to /en/robots.txt (usually a 404)
+// makes Google treat the site as having no robots.txt at all.
+const LOCALE_NEUTRAL_PATHS = [
+  /^\/api\//,
+  /^\/_next\//,
+  /^\/static\//,
+  /^\/\.well-known\//,
+  /^\/robots\.txt$/,
+  /^\/[^/]*sitemap[^/]*\.xml(?:\.gz)?$/,
+  // Any path whose last segment has a file extension (favicon.ico,
+  // manifest.webmanifest, /images/logo.png, ...).
+  /\/[^/]+\.[a-z0-9]+$/i,
+];
 
 function pickLocale(acceptLanguageHeader) {
   if (!acceptLanguageHeader) return DEFAULT_LOCALE;
 
   // Accept-Language is a comma-separated list of language tags with
   // optional q-weights, e.g. "fr-CA,fr;q=0.9,en;q=0.7". Parse to a
-  // sorted list of primary-language codes.
+  // list sorted by weight. q=0 means "not acceptable" (RFC 9110), so
+  // those tags are dropped, as are tags with a malformed weight.
   const candidates = acceptLanguageHeader
     .split(",")
     .map((entry) => {
       const [tag, ...params] = entry.trim().split(";");
       const q = params
-        .map((p) => p.trim())
+        .map((p) => p.trim().toLowerCase())
         .find((p) => p.startsWith("q="));
-      const weight = q ? parseFloat(q.slice(2)) : 1.0;
-      return { tag: tag.toLowerCase(), weight };
+      const weight = q === undefined ? 1 : Number(q.slice(2));
+      return { tag: tag.trim().toLowerCase(), weight };
     })
+    .filter(({ tag, weight }) => tag && weight > 0 && weight <= 1)
     .sort((a, b) => b.weight - a.weight);
 
   for (const { tag } of candidates) {
@@ -70,6 +85,13 @@ function pickLocale(acceptLanguageHeader) {
 export default {
   async fetch(request) {
     const url = new URL(request.url);
+
+    // 0. Only page views are redirected. A 302 turns a POST into a
+    //    GET in browsers, so a form posted to /contact would lose its
+    //    body.
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      return fetch(request);
+    }
 
     // 1. If the URL already has a locale prefix, pass through to
     //    the origin without any redirect. This is the rule that
