@@ -8,7 +8,8 @@
 // The API matches the Python version function-for-function:
 //
 //   - Unicode NFKD normalization + diacritic stripping for ASCII
-//     output. For non-Latin scripts, see the note below.
+//     output, after folding letters NFKD leaves alone (ß, æ, ø, ł,
+//     đ, þ). For non-Latin scripts, see the note below.
 //   - Lowercase, non-alphanumeric -> hyphen, collapse hyphens, trim.
 //   - Word-boundary-aware truncation to maxLength.
 //   - Reserved-word protection against routing conflicts.
@@ -46,6 +47,21 @@ export const RESERVED_SLUGS: ReadonlySet<string> = new Set([
 
 export const FALLBACK_SLUG = "untitled";
 
+// Latin letters that NFKD does not decompose, so stripping marks
+// alone would drop them ("Straße" -> "stra-e", "Łódź" -> "odz").
+const LATIN_FOLDS: Readonly<Record<string, string>> = {
+  ß: "ss", ẞ: "ss", æ: "ae", Æ: "ae", œ: "oe", Œ: "oe", ø: "o", Ø: "o",
+  đ: "d", Đ: "d", ð: "d", Ð: "d", þ: "th", Þ: "th", ł: "l", Ł: "l",
+  ı: "i", ħ: "h", Ħ: "h",
+};
+const LATIN_FOLD_PATTERN = new RegExp(`[${Object.keys(LATIN_FOLDS).join("")}]`, "g");
+
+/** Append a numeric suffix, trimming the base to fit, never "--2". */
+function withSuffix(base: string, counter: number, maxLength: number): string {
+  const suffix = `-${counter}`;
+  return base.slice(0, maxLength - suffix.length).replace(/-+$/, "") + suffix;
+}
+
 export interface SlugOptions {
   /** Maximum slug length. Defaults to 80. */
   maxLength?: number;
@@ -63,18 +79,19 @@ export async function generateSlug(
 ): Promise<string> {
   const { maxLength = 80, existsFn } = options;
 
-  // Step 1, Unicode NFKD normalization makes diacritics easy to
-  // strip in step 2.
-  // Step 2, strip combining diacritical marks (the U+0300-U+036F
-  // range covers most Latin-script diacritics after NFKD).
+  // Step 1, fold Latin letters NFKD cannot decompose, then NFKD
+  // normalization makes diacritics easy to strip in step 2.
+  // Step 2, strip combining marks (\p{M}, which covers the
+  // U+0300-U+036F diacritics and the other combining blocks).
   // Step 3, lowercase.
   // Step 4, non-alphanumeric runs collapse to a single hyphen.
   // Step 5, collapse consecutive hyphens (defensive, the previous
   // regex already does this, but kept for clarity).
   // Step 6, trim leading and trailing hyphens.
   let slug = title
+    .replace(LATIN_FOLD_PATTERN, (c) => LATIN_FOLDS[c])
     .normalize("NFKD")
-    .replace(/[̀-ͯ]/g, "")
+    .replace(/\p{M}/gu, "")
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/-+/g, "-")
@@ -100,8 +117,7 @@ export async function generateSlug(
   const baseSlug = slug;
   let counter = 2;
   if (RESERVED_SLUGS.has(slug)) {
-    const suffix = `-${counter}`;
-    slug = baseSlug.slice(0, maxLength - suffix.length) + suffix;
+    slug = withSuffix(baseSlug, counter, maxLength);
     counter += 1;
   }
 
@@ -110,8 +126,7 @@ export async function generateSlug(
   if (existsFn) {
     let attempts = 0;
     while (await existsFn(slug)) {
-      const suffix = `-${counter}`;
-      slug = baseSlug.slice(0, maxLength - suffix.length) + suffix;
+      slug = withSuffix(baseSlug, counter, maxLength);
       counter += 1;
       attempts += 1;
       if (attempts > 10_000) {

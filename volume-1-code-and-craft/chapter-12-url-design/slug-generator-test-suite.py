@@ -40,7 +40,7 @@ import sqlite3
 import sys
 import threading
 from dataclasses import dataclass, field
-from typing import Any, Callable, Optional
+from typing import Any, Callable
 
 
 @dataclass
@@ -133,6 +133,17 @@ def expect_not_equal(forbidden: str) -> Callable[[str], tuple[bool, str]]:
     return check
 
 
+def expect_word_boundary_prefix(full: str) -> Callable[[str], tuple[bool, str]]:
+    """The slug must be `full` cut at a hyphen, not in the middle of a word."""
+    def check(slug: str) -> tuple[bool, str]:
+        ok = slug == full or full.startswith(slug + "-")
+        return (
+            ok,
+            f"slug {slug!r} is not {full!r} truncated at a word boundary",
+        )
+    return check
+
+
 def basic_expectations(max_length: int = 80) -> list:
     return [
         expect_non_empty(),
@@ -200,8 +211,9 @@ TEST_CASES = [
         expectations=basic_expectations(),
     ),
 
-    # Non-Latin scripts. Either transliteration or a defined fallback
-    # is acceptable, but the slug must not be empty.
+    # Non-Latin scripts. Either transliteration or a defined ASCII
+    # fallback (timestamp, hash, "untitled") is acceptable, but the
+    # slug must not be empty or keep the original script.
     TestCase(
         name="non_latin_russian",
         category="non_latin",
@@ -218,6 +230,7 @@ TEST_CASES = [
         title="東京",
         expectations=[
             expect_non_empty(),
+            expect_only_ascii(),
             expect_only_lowercase(),
         ],
     ),
@@ -227,6 +240,7 @@ TEST_CASES = [
         title="مرحبا بالعالم",
         expectations=[
             expect_non_empty(),
+            expect_only_ascii(),
             expect_only_lowercase(),
         ],
     ),
@@ -236,6 +250,7 @@ TEST_CASES = [
         title="Καλημέρα κόσμε",
         expectations=[
             expect_non_empty(),
+            expect_only_ascii(),
             expect_only_lowercase(),
         ],
     ),
@@ -275,7 +290,13 @@ TEST_CASES = [
             "typical maximum slug length and must be truncated cleanly "
             "without breaking words in the middle of any term"
         ),
-        expectations=basic_expectations(),
+        expectations=basic_expectations() + [
+            expect_word_boundary_prefix(
+                "a-very-long-article-title-that-significantly-exceeds-the-"
+                "typical-maximum-slug-length-and-must-be-truncated-cleanly-"
+                "without-breaking-words-in-the-middle-of-any-term"
+            ),
+        ],
     ),
 
     # Empty and whitespace cases.
@@ -300,20 +321,63 @@ TEST_CASES = [
 ]
 
 
+def length_edge_cases(max_length: int) -> list[TestCase]:
+    """A title whose slug is exactly max_length must come back whole;
+    one character more must be cut back to the previous word."""
+    # "word-word-...-word", cut to max_length, with the last word
+    # padded so the slug is exactly max_length characters long.
+    exact = ("word-" * max_length)[:max_length].rstrip("-")
+    exact += "x" * (max_length - len(exact))
+    over = exact + "y"
+    return [
+        TestCase(
+            name="length_exactly_max",
+            category="length",
+            title=exact.replace("-", " "),
+            expectations=basic_expectations(max_length) + [
+                expect_pattern(f"^{re.escape(exact)}$"),
+            ],
+        ),
+        TestCase(
+            name="length_one_over_max",
+            category="length",
+            title=over.replace("-", " "),
+            expectations=basic_expectations(max_length) + [
+                expect_word_boundary_prefix(over),
+                expect_not_equal(over[:max_length]),
+            ],
+        ),
+    ]
+
+
+CATEGORIES = frozenset(
+    {c.category for c in TEST_CASES} | {"collisions", "race"}
+)
+
+
+def accepts(fn: Callable, name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
 def run_single_case(
     case: TestCase, generate_slug: Callable, max_length: int = 80
 ) -> tuple[bool, str, list[str]]:
     """Run one test case and return (passed, slug, failure_messages)."""
     try:
-        slug = generate_slug(case.title, max_length=max_length)
-    except TypeError:
-        # Function may not accept max_length keyword.
-        try:
+        if accepts(generate_slug, "max_length"):
+            slug = generate_slug(case.title, max_length=max_length)
+        else:
             slug = generate_slug(case.title)
-        except Exception as exc:
-            return False, "", [f"function raised exception: {exc}"]
     except Exception as exc:
-        return False, "", [f"function raised exception: {exc}"]
+        return False, "", [f"function raised exception: {exc!r}"]
+    if not isinstance(slug, str):
+        return False, "", [f"function returned {type(slug).__name__}, not str"]
 
     failures: list[str] = []
     for expectation in case.expectations:
@@ -339,11 +403,12 @@ def run_collision_case(generate_slug: Callable) -> tuple[bool, list[str]]:
     failures: list[str] = []
     produced = []
 
-    sig = inspect.signature(generate_slug)
-    if "exists_fn" not in sig.parameters:
+    if not accepts(generate_slug, "exists_fn"):
         return False, [
-            "function does not accept exists_fn parameter, "
-            "cannot test collision resolution"
+            (
+                "function does not accept exists_fn parameter, "
+                "cannot test collision resolution"
+            )
         ]
 
     for i, title in enumerate(titles):
@@ -375,19 +440,26 @@ def run_race_condition_case(
     )
     db.commit()
 
-    lock = threading.Lock()
+    # One sqlite3 connection must not be used by two threads at once,
+    # so every statement takes the lock. The check (exists_fn) and the
+    # INSERT take it separately, which leaves the check-then-insert
+    # window open: that window is the race being simulated. RLock,
+    # because the retry calls exists_fn while holding the lock.
+    lock = threading.RLock()
 
     def exists_fn(s: str) -> bool:
-        cur = db.execute("SELECT 1 FROM articles WHERE slug = ?", (s,))
-        return cur.fetchone() is not None
+        with lock:
+            cur = db.execute("SELECT 1 FROM articles WHERE slug = ?", (s,))
+            return cur.fetchone() is not None
 
     results: list[tuple[bool, str]] = []
     failures: list[str] = []
 
+    has_exists_fn = accepts(generate_slug, "exists_fn")
+
     def worker(title: str) -> None:
-        sig = inspect.signature(generate_slug)
         try:
-            if "exists_fn" in sig.parameters:
+            if has_exists_fn:
                 slug = generate_slug(title, exists_fn=exists_fn)
             else:
                 slug = generate_slug(title)
@@ -402,7 +474,7 @@ def run_race_condition_case(
                 except sqlite3.IntegrityError:
                     # Race condition fired. Retry with collision
                     # resolution against the now-populated table.
-                    if "exists_fn" in sig.parameters:
+                    if has_exists_fn:
                         slug = generate_slug(title, exists_fn=exists_fn)
                         try:
                             db.execute(
@@ -429,6 +501,7 @@ def run_race_condition_case(
     for t in threads:
         t.join()
 
+    stored = [row[0] for row in db.execute("SELECT slug FROM articles")]
     db.close()
 
     successes = [s for ok, s in results if ok]
@@ -440,6 +513,10 @@ def run_race_condition_case(
     if len(set(successes)) != len(successes):
         failures.append(
             f"concurrent inserts produced duplicate slugs: {successes}"
+        )
+    if sorted(stored) != sorted(successes):
+        failures.append(
+            f"table holds {sorted(stored)}, but inserts reported {sorted(successes)}"
         )
 
     return len(failures) == 0, failures
@@ -492,6 +569,8 @@ def main() -> int:
     parser.add_argument(
         "--max-length",
         type=int,
+        choices=range(10, 2049),
+        metavar="N",
         default=80,
         help="Max length passed to the slug function. Default, 80.",
     )
@@ -504,15 +583,22 @@ def main() -> int:
     generate_slug = load_generate_slug(args.module, args.function)
 
     categories = (
-        set(c.strip() for c in args.only.split(","))
+        {c.strip() for c in args.only.split(",") if c.strip()}
         if args.only
         else None
     )
+    if categories is not None:
+        unknown = categories - CATEGORIES
+        if unknown or not categories:
+            parser.error(
+                f"unknown --only categories: {', '.join(sorted(unknown)) or '(none)'}. "
+                f"Choose from {', '.join(sorted(CATEGORIES))}."
+            )
 
     results: list[dict[str, Any]] = []
 
     # Standard cases.
-    for case in TEST_CASES:
+    for case in TEST_CASES + length_edge_cases(args.max_length):
         if categories and case.category not in categories:
             continue
         ok, slug, failures = run_single_case(
@@ -552,7 +638,7 @@ def main() -> int:
     passed = sum(1 for r in results if r["passed"])
     failed = sum(1 for r in results if not r["passed"])
 
-    print(f"\nSlug generator test suite", file=sys.stderr)
+    print("\nSlug generator test suite", file=sys.stderr)
     print(f"Module, {args.module}.{args.function}", file=sys.stderr)
     print(
         f"Results, {passed} passed, {failed} failed "
