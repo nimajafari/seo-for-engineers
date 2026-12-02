@@ -1,15 +1,20 @@
 // trailing-slash-middleware.example.js
 //
 // Express middleware that enforces the no-trailing-slash convention
-// described in Chapter 12 of SEO for Engineers, Volume 1. Any
-// request whose path ends with `/` (other than the root `/` itself)
-// is 301-redirected to the same URL with the trailing slash removed.
-// Query strings and fragments are preserved.
+// described in Chapter 12 of SEO for Engineers, Volume 1. Any GET or
+// HEAD request whose path ends with `/` (other than the root `/`
+// itself) is 301-redirected, in one hop, to the same URL with the
+// trailing slashes removed. The query string is preserved.
 //
 // The 301 (permanent) is intentional. A 302 (temporary) would tell
 // search engines to keep both URL variants in the index, which is
 // the opposite of what trailing-slash normalization is meant to
-// accomplish.
+// accomplish. Other methods are passed through untouched: browsers
+// turn a redirected POST into a GET and drop the form body.
+//
+// Leading slashes are collapsed too. Without that, a request for
+// `//evil.example/` would redirect to `//evil.example`, which
+// browsers treat as a link to another site (an open redirect).
 //
 // Apply this middleware as early as possible in the request
 // pipeline, before routing and before any handlers that might
@@ -21,6 +26,9 @@
 //   const app = express();
 //   app.use(stripTrailingSlash);
 //   // ... routes
+//
+// It also works inside a router mounted at a sub-path, because the
+// redirect is built from req.originalUrl.
 //
 // If your site uses the opposite convention (trailing slashes
 // required), this middleware should not be used. Instead, redirect
@@ -39,18 +47,23 @@
  * @param {import("express").NextFunction} next
  */
 function stripTrailingSlash(req, res, next) {
-  // The path is everything before `?` in the URL, without the
-  // query string. We compare against req.path (Express-normalized)
-  // and reconstruct the redirect target with req.url to preserve
-  // the query string.
-  if (req.path === "/" || !req.path.endsWith("/")) {
+  if (req.method !== "GET" && req.method !== "HEAD") {
     return next();
   }
 
-  // Reconstruct the path-without-trailing-slash plus query string.
-  const newPath = req.path.slice(0, -1);
-  const querySuffix = req.url.slice(req.path.length);
-  res.redirect(301, newPath + querySuffix);
+  // originalUrl is the full request target, even inside a mounted
+  // router, where req.url and req.path are relative to the mount.
+  const url = req.originalUrl || req.url;
+  const queryStart = url.indexOf("?");
+  const path = queryStart === -1 ? url : url.slice(0, queryStart);
+  const query = queryStart === -1 ? "" : url.slice(queryStart);
+
+  if (path === "/" || !path.endsWith("/")) {
+    return next();
+  }
+
+  const newPath = "/" + path.replace(/^\/+/, "").replace(/\/+$/, "");
+  res.redirect(301, newPath + query);
 }
 
 module.exports = { stripTrailingSlash };
