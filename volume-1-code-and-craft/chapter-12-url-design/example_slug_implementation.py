@@ -36,6 +36,21 @@ RESERVED_SLUGS = frozenset({
 
 FALLBACK_SLUG = "untitled"
 
+# Latin letters that NFKD does not decompose, so the no-unidecode
+# fallback would otherwise drop them ("Straße" -> "stra-e").
+LATIN_FOLDS = str.maketrans({
+    "ß": "ss", "ẞ": "SS", "æ": "ae", "Æ": "AE", "œ": "oe", "Œ": "OE",
+    "ø": "o", "Ø": "O", "đ": "d", "Đ": "D", "ð": "d", "Ð": "D",
+    "þ": "th", "Þ": "TH", "ł": "l", "Ł": "L", "ı": "i", "ħ": "h",
+    "Ħ": "H",
+})
+
+
+def _with_suffix(base: str, suffix: str, max_length: int) -> str:
+    """Append a numeric suffix, trimming the base to fit and never
+    leaving a hyphen before the suffix's own hyphen."""
+    return base[: max_length - len(suffix)].rstrip("-") + suffix
+
 
 def generate_slug(
     title: str,
@@ -63,7 +78,9 @@ def generate_slug(
     if HAS_UNIDECODE:
         ascii_text = unidecode(title or "")
     else:
-        normalized = unicodedata.normalize("NFKD", title or "")
+        normalized = unicodedata.normalize(
+            "NFKD", (title or "").translate(LATIN_FOLDS)
+        )
         ascii_text = "".join(
             c for c in normalized if not unicodedata.combining(c)
         )
@@ -100,16 +117,14 @@ def generate_slug(
     base_slug = slug
     counter = 2
     if slug in RESERVED_SLUGS:
-        suffix = f"-{counter}"
-        slug = base_slug[: max_length - len(suffix)] + suffix
+        slug = _with_suffix(base_slug, f"-{counter}", max_length)
         counter += 1
 
     # Step 9, collision resolution against the supplied existence
     # check.
     if exists_fn is not None:
         while exists_fn(slug):
-            suffix = f"-{counter}"
-            slug = base_slug[: max_length - len(suffix)] + suffix
+            slug = _with_suffix(base_slug, f"-{counter}", max_length)
             counter += 1
             if counter > 10_000:
                 raise ValueError(

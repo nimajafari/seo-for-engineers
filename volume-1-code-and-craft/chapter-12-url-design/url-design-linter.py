@@ -8,8 +8,10 @@ standards.
 
 Checks performed against every URL.
 
-  1. Case. Path must be lowercase.
-  2. Trailing slash. Must match the configured convention.
+  1. Case. Path must be lowercase (percent-escapes such as %C3%A9
+     do not count).
+  2. Trailing slash. Must match the configured convention. Paths
+     ending in a file name (/feed.xml) are exempt from "require".
   3. Insignificant query parameters. Tracking, session, and display
      parameters must not appear in canonical URLs.
   4. Reserved slugs. Path segments matching reserved keywords are
@@ -26,6 +28,14 @@ Usage:
     python url-design-linter.py --sitemap <url> --trailing-slash require
     python url-design-linter.py --sitemap <url> --output report.json
 
+Sitemaps may be gzipped (.xml.gz) or omit the sitemap namespace.
+
+Exit codes:
+    0  no errors (warnings allowed)
+    1  at least one error
+    2  usage error, the sitemap or URL file could not be read or lists
+       no URLs, or a child sitemap could not be read (and no errors)
+
 Install:
     pip install -r requirements.txt
 
@@ -35,17 +45,17 @@ Reference: SEO for Engineers, Volume 1, Chapter 12.
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
+import re
 import sys
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import parse_qs, urlparse
 
 import requests
 from lxml import etree
-
-SITEMAP_NS = "http://www.sitemaps.org/schemas/sitemap/0.9"
 
 REQUEST_TIMEOUT_SECONDS = 30
 MAX_SITEMAP_INDEX_DEPTH = 3
@@ -58,14 +68,19 @@ DEFAULT_MAX_LENGTH = 2048
 DEFAULT_MAX_DEPTH = 8
 DEFAULT_ENCODED_DENSITY_THRESHOLD = 0.20  # 20% percent-encoded chars
 
-# Default insignificant query parameters, from the chapter's
-# INSIGNIFICANT_PARAMS set.
+# Default insignificant query parameters: the chapter's
+# INSIGNIFICANT_PARAMS set (url-normalization.example.py) plus the
+# display parameters that never belong in a canonical URL.
 DEFAULT_INSIGNIFICANT_PARAMS = frozenset({
     "utm_source", "utm_medium", "utm_campaign", "utm_term",
     "utm_content", "fbclid", "gclid", "msclkid", "ref",
     "sessionid", "sid", "source", "mc_cid", "mc_eid",
+    "_ga", "_gl", "yclid", "scid",
     "sort", "order", "view", "display",
 })
+
+PERCENT_ESCAPE = re.compile(r"%[0-9A-Fa-f]{2}")
+FILE_EXTENSION = re.compile(r"\.[A-Za-z0-9]{1,8}$")
 
 DEFAULT_RESERVED_SLUGS = frozenset({
     "admin", "api", "static", "assets", "login", "logout", "register",
@@ -76,70 +91,125 @@ DEFAULT_RESERVED_SLUGS = frozenset({
 })
 
 
+class InputError(Exception):
+    """The URL source (sitemap or file) could not be read."""
+
+
+def _local(tag: Any) -> str:
+    """Element name without its namespace ('' for comments and PIs)."""
+    return etree.QName(tag).localname if isinstance(tag, str) else ""
+
+
+def _child_locs(elem: Any, wrapper: str) -> list[str]:
+    """The <loc> text of each <wrapper> child (url or sitemap)."""
+    locs = []
+    for child in elem:
+        if _local(child.tag) != wrapper:
+            continue
+        for loc in child:
+            if _local(loc.tag) == "loc" and (loc.text or "").strip():
+                locs.append(loc.text.strip())
+                break
+    return locs
+
+
 def fetch_sitemap_content(source: str) -> bytes:
-    """Fetch a sitemap from a URL or read from a local path."""
+    """Fetch a sitemap from a URL or read it from a local path, and
+    decompress it if it is gzipped."""
     if source.startswith(("http://", "https://")):
-        response = requests.get(
-            source,
-            timeout=REQUEST_TIMEOUT_SECONDS,
-            headers={"User-Agent": USER_AGENT},
-        )
-        response.raise_for_status()
-        return response.content
-    return Path(source).read_bytes()
+        try:
+            response = requests.get(
+                source,
+                timeout=REQUEST_TIMEOUT_SECONDS,
+                headers={"User-Agent": USER_AGENT},
+            )
+        except requests.RequestException as exc:
+            raise InputError(f"could not fetch {source}: {exc}") from exc
+        if response.status_code != 200:
+            raise InputError(f"{source} returned HTTP {response.status_code}")
+        content = response.content
+    else:
+        try:
+            content = Path(source).read_bytes()
+        except OSError as exc:
+            raise InputError(f"could not read {source}: {exc}") from exc
+    if content[:2] == b"\x1f\x8b":
+        try:
+            content = gzip.decompress(content)
+        except (OSError, EOFError) as exc:
+            raise InputError(f"{source} is not valid gzip: {exc}") from exc
+    return content
 
 
-def parse_sitemap_urls(source: str, depth: int = 0) -> list[str]:
-    """Parse a sitemap (or sitemap index) and return the URL list."""
-    if depth > MAX_SITEMAP_INDEX_DEPTH:
-        print(
-            f"WARN: sitemap index depth exceeded at {source}",
-            file=sys.stderr,
-        )
-        return []
+def parse_sitemap_urls(
+    source: str,
+    depth: int = 0,
+    errors: list[str] | None = None,
+    _seen: set[str] | None = None,
+) -> list[str]:
+    """Parse a sitemap (or sitemap index) and return the URL list.
 
+    A sitemap that cannot be read raises InputError at the top level.
+    Below it, the failure is appended to `errors` and the rest of the
+    index is still read. Sitemaps without the sitemap namespace and
+    gzipped sitemaps are accepted.
+    """
+    if errors is None:
+        errors = []
+    if _seen is None:
+        _seen = set()
+    _seen.add(source)
+
+    # Sitemaps may come from untrusted URLs: no entity expansion, no
+    # network access while parsing.
+    parser = etree.XMLParser(
+        resolve_entities=False, no_network=True, dtd_validation=False
+    )
     try:
-        content = fetch_sitemap_content(source)
-        root = etree.fromstring(content)
-    except Exception as exc:
-        print(f"WARN: failed to load {source}, {exc}", file=sys.stderr)
-        return []
+        root = etree.fromstring(fetch_sitemap_content(source), parser=parser)
+    except etree.XMLSyntaxError as exc:
+        raise InputError(f"{source} is not valid XML: {exc}") from exc
+    kind = _local(root.tag)
 
-    urls: list[str] = []
-
-    if root.tag.endswith("sitemapindex"):
-        for child in root.findall(f"{{{SITEMAP_NS}}}sitemap"):
-            loc = child.find(f"{{{SITEMAP_NS}}}loc")
-            if loc is not None and loc.text:
-                urls.extend(parse_sitemap_urls(loc.text.strip(), depth + 1))
+    if kind == "sitemapindex":
+        urls: list[str] = []
+        for loc in _child_locs(root, "sitemap"):
+            if loc in _seen:
+                continue
+            if depth + 1 > MAX_SITEMAP_INDEX_DEPTH:
+                errors.append(f"sitemap index nesting too deep; {loc} was not read")
+                continue
+            try:
+                urls.extend(parse_sitemap_urls(loc, depth + 1, errors, _seen))
+            except InputError as exc:
+                errors.append(str(exc))
         return urls
-
-    for url_elem in root.findall(f"{{{SITEMAP_NS}}}url"):
-        loc = url_elem.find(f"{{{SITEMAP_NS}}}loc")
-        if loc is not None and loc.text:
-            urls.append(loc.text.strip())
-
-    return urls
+    if kind == "urlset":
+        return _child_locs(root, "url")
+    raise InputError(f"{source} is not a sitemap (root element <{kind}>)")
 
 
-def load_urls(args: argparse.Namespace) -> list[str]:
-    """Load URLs from a sitemap or file, depending on arguments."""
-    if args.sitemap:
-        return parse_sitemap_urls(args.sitemap)
-    if args.urls:
-        return [
-            line.strip()
-            for line in Path(args.urls).read_text().splitlines()
-            if line.strip() and not line.strip().startswith("#")
-        ]
-    return []
+def read_url_file(path: str) -> list[str]:
+    """One URL per line; blank lines and # comments are skipped."""
+    try:
+        text = Path(path).read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise InputError(f"could not read {path}: {exc}") from exc
+    return [
+        line.strip()
+        for line in text.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
 
 
 def check_case(url: str, parsed) -> list[dict[str, str]]:
-    """Path must be lowercase. Query string values may be case-sensitive."""
+    """Path must be lowercase. Query string values may be case-sensitive.
+    Percent-escapes are ignored: RFC 3986 recommends uppercase hex
+    digits, so /caf%C3%A9 is a lowercase path."""
     issues = []
     path = parsed.path
-    if path != path.lower():
+    letters = PERCENT_ESCAPE.sub("", path)
+    if letters != letters.lower():
         issues.append({
             "severity": "error",
             "rule": "mixed_case_path",
@@ -162,7 +232,9 @@ def check_trailing_slash(
         return issues  # Root is always allowed to have trailing slash
 
     has_trailing = path.endswith("/")
-    if convention == "require" and not has_trailing:
+    # Files (/feed.xml, /logo.png) never take a trailing slash.
+    is_file = FILE_EXTENSION.search(path.rsplit("/", 1)[-1]) is not None
+    if convention == "require" and not has_trailing and not is_file:
         issues.append({
             "severity": "error",
             "rule": "missing_trailing_slash",
@@ -321,13 +393,38 @@ def lint_url(
     return issues
 
 
+def positive_int(value: str) -> int:
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError(f"must be at least 1, got {value}")
+    return number
+
+
+def density(value: str) -> float:
+    number = float(value)
+    if not 0 < number <= 1:
+        raise argparse.ArgumentTypeError(f"must be between 0 and 1, got {value}")
+    return number
+
+
+def exit_code(issues: list[dict[str, str]], load_errors: list[str]) -> int:
+    """1 for any error, else 2 if part of the input could not be read,
+    else 0."""
+    if any(i["severity"] == "error" for i in issues):
+        return 1
+    return 2 if load_errors else 0
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument(
         "--sitemap",
         help="Sitemap URL or local file path. Sitemap indexes are followed.",
     )
-    parser.add_argument(
+    source.add_argument(
         "--urls",
         help="Path to a file containing one URL per line.",
     )
@@ -339,19 +436,19 @@ def main() -> int:
     )
     parser.add_argument(
         "--max-length",
-        type=int,
+        type=positive_int,
         default=DEFAULT_MAX_LENGTH,
         help=f"Maximum URL length. Default, {DEFAULT_MAX_LENGTH}.",
     )
     parser.add_argument(
         "--max-depth",
-        type=int,
+        type=positive_int,
         default=DEFAULT_MAX_DEPTH,
         help=f"Maximum path-segment depth. Default, {DEFAULT_MAX_DEPTH}.",
     )
     parser.add_argument(
         "--encoded-density",
-        type=float,
+        type=density,
         default=DEFAULT_ENCODED_DENSITY_THRESHOLD,
         help=(
             "Percent-encoded character density threshold (0.0 to 1.0). "
@@ -360,15 +457,25 @@ def main() -> int:
     )
     parser.add_argument(
         "--output",
-        help="Optional path to write the JSON report.",
+        help="Write the JSON report to this path instead of stdout.",
     )
     args = parser.parse_args()
 
-    if not args.sitemap and not args.urls:
-        parser.error("Must provide --sitemap or --urls.")
-
-    urls = load_urls(args)
+    load_errors: list[str] = []
+    try:
+        if args.sitemap:
+            urls = parse_sitemap_urls(args.sitemap, errors=load_errors)
+        else:
+            urls = read_url_file(args.urls)
+    except InputError as exc:
+        print(f"FATAL: {exc}", file=sys.stderr)
+        return 2
+    for error in load_errors:
+        print(f"WARN: {error}", file=sys.stderr)
     print(f"Loaded {len(urls)} URLs for linting.", file=sys.stderr)
+    if not urls:
+        print("FATAL: no URLs to lint.", file=sys.stderr)
+        return 2
 
     all_issues: list[dict[str, str]] = []
     for url in urls:
@@ -394,6 +501,7 @@ def main() -> int:
         "urls_checked": len(urls),
         "error_count": len(errors),
         "warning_count": len(warnings),
+        "unreadable_sitemaps": load_errors,
         "issues_by_rule": dict(rule_counts),
         "issues": all_issues,
     }
@@ -429,7 +537,7 @@ def main() -> int:
     if not args.output:
         print(output_text)
 
-    return 1 if errors else 0
+    return exit_code(all_issues, load_errors)
 
 
 if __name__ == "__main__":
