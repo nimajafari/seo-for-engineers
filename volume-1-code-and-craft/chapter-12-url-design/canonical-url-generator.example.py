@@ -10,8 +10,10 @@ classifies every incoming parameter against them:
     - In non_indexable_params: explicitly dropped. This list
       documents the parameters you know about and want stripped
       (tracking, pagination, sort order).
-    - In indexable_params: included in the canonical (if truthy),
-      sorted alphabetically.
+    - In indexable_params: included in the canonical (if non-empty).
+      Keys are sorted, and a multi-value parameter's values are
+      de-duplicated and sorted, so ?category=boots&category=shoes and
+      ?category=shoes&category=boots get the same canonical.
     - In neither: logged as an unknown parameter so it surfaces in
       monitoring, then dropped. Treating unknowns as "drop and
       report" is safer than "include by default", which can leak
@@ -91,6 +93,8 @@ def generate_canonical(
         if k in config.non_indexable_params:
             continue
         if k in config.indexable_params:
+            if isinstance(v, (list, tuple, set)):
+                v = sorted({item for item in v if item})
             if v:
                 canonical_params[k] = v
             continue
@@ -102,7 +106,7 @@ def generate_canonical(
             k, path,
         )
 
-    canonical = f"{config.base_url}{path}"
+    canonical = config.base_url.rstrip("/") + "/" + path.lstrip("/")
     if canonical_params:
         canonical += "?" + urlencode(canonical_params, doseq=True)
     return canonical
@@ -122,7 +126,7 @@ if __name__ == "__main__":
         ("/products", {"utm_source": "email"}),
         # Mixed. category survives, sort and utm_* dropped.
         ("/products", {"category": "shoes", "sort": "price", "utm_source": "email"}),
-        # Multi-value parameter.
+        # Multi-value parameter, values sorted.
         ("/products", {"category": ["shoes", "boots"]}),
         # Empty value is treated as absent.
         ("/products", {"category": "", "brand": "acme"}),

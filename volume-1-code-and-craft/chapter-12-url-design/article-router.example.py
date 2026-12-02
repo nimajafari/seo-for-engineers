@@ -13,23 +13,26 @@ How it works:
     GET /articles/12345/url-design-for-engineers
         -> 200 with the rendered article.
 
-    GET /articles/12345/wrong-slug-here
-        -> 301 redirect to /articles/12345/<canonical-slug>.
+    GET /articles/12345/wrong-slug-here?utm_source=news
+        -> 301 redirect to /articles/12345/<canonical-slug>?utm_source=news
+           (the query string is kept, so campaign tracking survives).
 
     GET /articles/12345/
     GET /articles/12345
-        -> The standard Flask routing returns 404 because <slug>
-           is required; if you want the slug-less form to canonicalize
-           to the full URL too, add a second route below that
-           captures the slug as optional and 301-redirects.
+        -> 301 redirect to the full URL, via the optional second
+           route at the bottom of this file.
 
 The ID is the routing key; the slug is cosmetic. If the article's
 slug changes (via Article.update_slug), the redirect from old to
 new slug should also be recorded in a SlugRedirect table so the
 old URL still works for inbound external links.
 
-This file is a route-handler reference, not a runnable app. The
-Article model is a stub showing the shape the handler depends on.
+The Article model is an in-memory stub showing the shape the
+handler depends on, and the page is rendered from an inline template,
+so the file runs as is:
+
+    pip install flask
+    flask --app article-router.example.py run
 
 Reference: SEO for Engineers, Volume 1, Chapter 12.
 """
@@ -37,7 +40,8 @@ Reference: SEO for Engineers, Volume 1, Chapter 12.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from flask import Flask, abort, redirect, render_template, url_for
+
+from flask import Flask, abort, redirect, render_template_string, request, url_for
 
 app = Flask(__name__)
 
@@ -75,6 +79,26 @@ _STORE: dict[int, Article] = {
 }
 
 
+# Stand-in for templates/article.html. Jinja escapes the fields.
+ARTICLE_TEMPLATE = """<!doctype html>
+<html lang="en">
+<head>
+  <title>{{ article.title }}</title>
+  <link rel="canonical" href="{{ url_for('article_view', article_id=article.id, slug=article.slug, _external=True) }}">
+</head>
+<body><h1>{{ article.title }}</h1><p>{{ article.body }}</p></body>
+</html>
+"""
+
+
+def canonical_redirect(article: Article):
+    """301 to the article's canonical URL, keeping the query string."""
+    target = url_for("article_view", article_id=article.id, slug=article.slug)
+    if request.query_string:
+        target += "?" + request.query_string.decode("latin-1")
+    return redirect(target, code=301)
+
+
 # ---------------------------------------------------------------------------
 # The route handler.
 # ---------------------------------------------------------------------------
@@ -90,14 +114,9 @@ def article_view(article_id: int, slug: str):
     article = Article.get_or_404(article_id)
 
     if slug != article.slug:
-        canonical_url = url_for(
-            "article_view",
-            article_id=article_id,
-            slug=article.slug,
-        )
-        return redirect(canonical_url, code=301)
+        return canonical_redirect(article)
 
-    return render_template("article.html", article=article)
+    return render_template_string(ARTICLE_TEMPLATE, article=article)
 
 
 # ---------------------------------------------------------------------------
@@ -109,13 +128,7 @@ def article_view(article_id: int, slug: str):
 @app.route("/articles/<int:article_id>")
 @app.route("/articles/<int:article_id>/")
 def article_no_slug(article_id: int):
-    article = Article.get_or_404(article_id)
-    canonical_url = url_for(
-        "article_view",
-        article_id=article_id,
-        slug=article.slug,
-    )
-    return redirect(canonical_url, code=301)
+    return canonical_redirect(Article.get_or_404(article_id))
 
 
 if __name__ == "__main__":

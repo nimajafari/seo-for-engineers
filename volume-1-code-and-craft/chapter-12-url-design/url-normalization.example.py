@@ -6,9 +6,9 @@ URL normalization utilities described in Chapter 12 of SEO for
 Engineers, Volume 1. Two functions:
 
     normalize_url(url)
-        Sort query parameters alphabetically, lowercase the host
-        and path, strip the fragment, and strip a trailing slash
-        from non-root paths. Use this when generating canonical
+        Sort query parameters alphabetically, lowercase the scheme
+        and host, drop a default port, strip the fragment, and strip
+        a trailing slash from non-root paths. Use this when generating canonical
         URLs, sitemap entries, or internal links so the same logical
         URL always serializes the same way.
 
@@ -40,11 +40,15 @@ INSIGNIFICANT_PARAMS: frozenset[str] = frozenset({
 })
 
 
+DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
 def normalize_url(url: str) -> str:
     """
     Reduce a URL to a canonical form by:
       - Lowercasing the scheme and host (RFC 3986 says these are
-        case-insensitive).
+        case-insensitive) and dropping the default port (:80 for
+        http, :443 for https).
       - Sorting query parameters alphabetically by key, and within
         each key, sorting multi-values lexically.
       - Stripping a trailing slash from non-root paths.
@@ -77,9 +81,18 @@ def normalize_url(url: str) -> str:
     # preserves the root URL.
     path = parsed.path.rstrip("/") or "/"
 
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if ":" in host:
+        host = f"[{host}]"  # IPv6 literal
+    userinfo = parsed.netloc.rpartition("@")[0]
+    netloc = (userinfo + "@" if userinfo else "") + host
+    if parsed.port is not None and DEFAULT_PORTS.get(scheme) != parsed.port:
+        netloc += f":{parsed.port}"
+
     return urlunparse((
-        parsed.scheme.lower(),
-        parsed.netloc.lower(),
+        scheme,
+        netloc,
         path,
         parsed.params,
         normalized_query,
@@ -114,6 +127,8 @@ if __name__ == "__main__":
     cases = [
         # Sorted parameters, lowercased host, fragment stripped.
         "https://EXAMPLE.com/Products?color=red&category=shoes#reviews",
+        # Default port dropped.
+        "https://example.com:443/products",
         # Trailing slash stripped from non-root path.
         "https://example.com/products/",
         # Root slash preserved.
