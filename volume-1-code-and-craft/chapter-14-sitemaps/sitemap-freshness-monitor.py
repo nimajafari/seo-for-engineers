@@ -18,50 +18,72 @@ The two failure modes this catches that pure-static analysis cannot:
     a content-change trigger, or of editorial edits that bypass the
     content_updated_at update path.
 
+A <lastmod> that moves backwards between runs is reported too.
+
 State is persisted as JSON between runs so the script can run on a
-schedule (daily, weekly) and accumulate signal. A custom CSS selector
-can be passed to scope the content hash to a specific region of the
-page if the default heuristic is too broad or too narrow.
+schedule (daily, weekly) and accumulate signal. A URL that cannot be
+fetched keeps its previous state, so the next successful run compares
+across the gap. A custom CSS or XPath selector can be passed to scope
+the content hash to a specific region of the page if the default
+heuristic is too broad or too narrow; changing the selector starts a
+new baseline instead of reporting every URL as changed.
 
 The default content-extraction heuristic prefers <main> or <article>
 if present, otherwise falls back to <body>, and in both cases strips
 <script>, <style>, <nav>, <header>, <footer>, <aside>, and <noscript>
 before hashing.
 
-Exits non-zero on any error-severity finding. Overactive and stale
-<lastmod> findings are surfaced as warnings.
+Exit codes: 0 no errors, 1 at least one error finding, 2 usage error,
+an unreadable state file, or (with no errors) URLs or sitemaps that
+could not be fetched. Overactive, stale, and regressed <lastmod>
+findings are warnings.
 """
 
+from __future__ import annotations
+
 import argparse
-import gzip
 import hashlib
 import json
 import os
 import re
 import sys
+import tempfile
 import urllib.parse
+import zlib
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timedelta, timezone
 
 import requests
 from lxml import etree, html
+from lxml.cssselect import CSSSelector, SelectorError
 
 MAX_UNCOMPRESSED_BYTES = 50 * 1024 * 1024
-NS = {'sm': 'http://www.sitemaps.org/schemas/sitemap/0.9'}
-USER_AGENT = 'SitemapFreshnessMonitor/1.0 (+chapter-14-tooling)'
+MAX_INDEX_DEPTH = 5
+USER_AGENT = 'SitemapFreshnessMonitor/2.0 (+chapter-14-tooling)'
 DEFAULT_TIMEOUT = 15
 DEFAULT_SAMPLE_SIZE = 50
 DEFAULT_STATE_FILE = '.sitemap-freshness-state.json'
 STRIP_TAGS = ('script', 'style', 'nav', 'header', 'footer', 'aside', 'noscript')
-LASTMOD_DATE_ONLY = re.compile(r'^\d{4}-\d{2}-\d{2}$')
-LASTMOD_FULL = re.compile(
-    r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$'
+# Stored with each hash. A hash made by a different extractor version,
+# or with a different --selector, is not compared; it is replaced.
+# Version 2 keeps the text that follows a stripped element.
+EXTRACTOR_VERSION = 2
+
+# W3C Datetime (https://www.w3.org/TR/NOTE-datetime).
+W3C_DATETIME = re.compile(
+    r'^(?P<y>\d{4})(?:-(?P<mo>\d{2})(?:-(?P<d>\d{2})'
+    r'(?:T(?P<h>\d{2}):(?P<mi>\d{2})(?::(?P<s>\d{2})(?:\.\d+)?)?'
+    r'(?P<tz>Z|[+-]\d{2}:\d{2}))?)?)?$'
 )
+
+
+class StateError(Exception):
+    """The state file exists but cannot be used."""
 
 
 @dataclass
 class Finding:
-    severity: str
+    severity: str  # error, warning, info, or unverified (a fetch failed)
     check: str
     target_url: str | None
     detail: str
@@ -78,6 +100,13 @@ class Report:
     def has_errors(self):
         return any(f.severity == 'error' for f in self.findings)
 
+    def exit_code(self):
+        if self.has_errors:
+            return 1
+        if any(f.severity == 'unverified' for f in self.findings):
+            return 2
+        return 0
+
     def to_dict(self):
         return {'findings': [asdict(f) for f in self.findings]}
 
@@ -91,98 +120,167 @@ def http_get(url, **kwargs):
     )
 
 
+def parse_lastmod(value):
+    """The <lastmod> value as an aware datetime (date-only values are
+    midnight UTC), or None if it is not a valid W3C Datetime."""
+    m = W3C_DATETIME.match(value)
+    if not m:
+        return None
+    try:
+        tz = UTC
+        if m['tz'] and m['tz'] != 'Z':
+            sign = 1 if m['tz'][0] == '+' else -1
+            hours, minutes = int(m['tz'][1:3]), int(m['tz'][4:6])
+            if minutes > 59:
+                return None
+            tz = timezone(sign * timedelta(hours=hours, minutes=minutes))
+        return datetime(
+            int(m['y']), int(m['mo'] or 1), int(m['d'] or 1),
+            int(m['h'] or 0), int(m['mi'] or 0), int(m['s'] or 0),
+            tzinfo=tz,
+        )
+    except ValueError:
+        return None
+
+
 def is_valid_lastmod(value):
-    return bool(LASTMOD_FULL.match(value) or LASTMOD_DATE_ONLY.match(value))
+    return parse_lastmod(value) is not None
 
 
-def parse_lastmod_to_datetime(value):
-    text = value if 'T' in value else value + 'T00:00:00+00:00'
-    text = text.replace('Z', '+00:00')
-    return datetime.fromisoformat(text)
+# --- Fetching and parsing sitemaps -----------------------------------------
+
+def _read_limited(resp, limit):
+    """The response body, or None if it is longer than limit bytes."""
+    body = bytearray()
+    for chunk in resp.iter_content(64 * 1024):
+        body += chunk
+        if len(body) > limit:
+            return None
+    return bytes(body)
+
+
+def gunzip_limited(data, limit):
+    """Decompress gzip data without ever holding more than limit + 1
+    bytes. Returns None when the output is over the limit; raises
+    ValueError for a corrupt or truncated stream."""
+    d = zlib.decompressobj(wbits=16 + zlib.MAX_WBITS)
+    try:
+        out = d.decompress(data, limit + 1)
+    except zlib.error as e:
+        raise ValueError(str(e)) from e
+    if len(out) > limit:
+        return None
+    if not d.eof:
+        raise ValueError('the gzip stream is truncated')
+    return out
 
 
 def fetch_sitemap_bytes(url, report):
     try:
-        resp = http_get(url)
+        resp = http_get(url, stream=True)
+        if resp.status_code != 200:
+            report.add(
+                'error', 'sitemap_fetch', url,
+                f'sitemap returned HTTP {resp.status_code}',
+            )
+            return None
+        raw = _read_limited(resp, MAX_UNCOMPRESSED_BYTES)
     except requests.RequestException as e:
-        report.add('error', 'sitemap_fetch', url, f'fetch failed: {e}')
+        report.add('unverified', 'sitemap_fetch', url, f'fetch failed: {e}')
         return None
-    if resp.status_code != 200:
-        report.add(
-            'error', 'sitemap_fetch', url,
-            f'sitemap returned HTTP {resp.status_code}',
-        )
+    too_big = f'uncompressed size exceeds {MAX_UNCOMPRESSED_BYTES // (1024 * 1024)} MB'
+    if raw is None:
+        report.add('error', 'size', url, too_big)
         return None
-
-    raw = resp.content
     if raw[:2] == b'\x1f\x8b':
         try:
-            raw = gzip.decompress(raw)
-        except gzip.BadGzipFile as e:
+            raw = gunzip_limited(raw, MAX_UNCOMPRESSED_BYTES)
+        except ValueError as e:
             report.add('error', 'gzip', url, f'bad gzip payload: {e}')
             return None
-
-    if len(raw) > MAX_UNCOMPRESSED_BYTES:
-        report.add(
-            'error', 'size', url,
-            f'uncompressed size {len(raw)} exceeds 50 MB',
-        )
+        if raw is None:
+            report.add('error', 'size', url, too_big)
+            return None
     return raw
 
 
 def parse_sitemap_xml(raw, sitemap_url, report):
+    parser = etree.XMLParser(resolve_entities=False, no_network=True, huge_tree=False)
     try:
-        parser = etree.XMLParser(resolve_entities=False, no_network=True)
-        return etree.fromstring(raw, parser=parser)
+        root = etree.fromstring(raw, parser=parser)
     except etree.XMLSyntaxError as e:
         report.add('error', 'xml_syntax', sitemap_url, f'malformed XML: {e}')
         return None
+    if root is None:
+        report.add('error', 'xml_syntax', sitemap_url, 'empty document')
+        return None
+    return root
 
 
-def collect_entries(root, sitemap_url, report, depth=0):
-    if depth > 5:
-        report.add(
-            'error', 'sitemap_depth', sitemap_url,
-            'sitemap index nesting exceeds 5 levels',
-        )
-        return []
+def _local(tag):
+    """Element name without its namespace ('' for comments and PIs)."""
+    return etree.QName(tag).localname if isinstance(tag, str) else ''
 
-    tag = etree.QName(root).localname
+
+def _child_text(elem, name):
+    for child in elem:
+        if _local(child.tag) == name and (child.text or '').strip():
+            return child.text.strip()
+    return None
+
+
+def collect_entries(root, sitemap_url, report, depth=0, seen=None):
+    """Every {'loc', 'lastmod'} entry, following sitemap indexes."""
+    seen = seen if seen is not None else {sitemap_url}
+    tag = _local(root.tag)
     if tag == 'sitemapindex':
+        if depth >= MAX_INDEX_DEPTH:
+            report.add(
+                'error', 'sitemap_depth', sitemap_url,
+                f'sitemap index nesting exceeds {MAX_INDEX_DEPTH} levels',
+            )
+            return []
         entries = []
-        for s in root.findall('sm:sitemap/sm:loc', NS):
-            if not (s.text and s.text.strip()):
+        for child in root:
+            child_url = _child_text(child, 'loc') if _local(child.tag) == 'sitemap' else None
+            if child_url is None or child_url in seen:
                 continue
-            child_url = s.text.strip()
+            seen.add(child_url)
             raw = fetch_sitemap_bytes(child_url, report)
             if raw is None:
                 continue
             child_root = parse_sitemap_xml(raw, child_url, report)
             if child_root is None:
                 continue
-            entries.extend(
-                collect_entries(child_root, child_url, report, depth + 1)
-            )
+            entries.extend(collect_entries(child_root, child_url, report, depth + 1, seen))
         return entries
 
     if tag == 'urlset':
         entries = []
-        for url_el in root.findall('sm:url', NS):
-            loc_el = url_el.find('sm:loc', NS)
-            lastmod_el = url_el.find('sm:lastmod', NS)
-            if loc_el is None or not loc_el.text:
+        for child in root:
+            if _local(child.tag) != 'url':
                 continue
-            entries.append({
-                'loc': loc_el.text.strip(),
-                'lastmod': (
-                    lastmod_el.text.strip()
-                    if lastmod_el is not None and lastmod_el.text
-                    else None
-                ),
-            })
+            loc = _child_text(child, 'loc')
+            if loc:
+                entries.append({'loc': loc, 'lastmod': _child_text(child, 'lastmod')})
         return entries
 
+    report.add(
+        'error', 'not_a_sitemap', sitemap_url,
+        f'root element is <{tag}>, not <urlset> or <sitemapindex>',
+    )
     return []
+
+
+# --- Content hashing ---------------------------------------------------------
+
+def compile_selector(selector):
+    """An lxml XPath or CSSSelector. Selectors that begin with /, ./,
+    or ( are XPath; everything else is CSS, the same convention most
+    lxml tooling uses. Raises etree.XPathError or SelectorError."""
+    if selector.startswith(('/', './', '(')):
+        return etree.XPath(selector)
+    return CSSSelector(selector, translator='html')
 
 
 def extract_visible_text(body_bytes, selector):
@@ -193,25 +291,21 @@ def extract_visible_text(body_bytes, selector):
     Otherwise, prefer <main> or <article>, fall back to <body>. In every
     branch, STRIP_TAGS are removed before serialization so changes to
     navigation chrome or analytics inline scripts do not falsely signal a
-    content change.
+    content change. The text after a removed element is kept.
     """
     try:
-        tree = html.fromstring(body_bytes)
+        tree = html.document_fromstring(body_bytes)
     except (etree.ParserError, etree.XMLSyntaxError, ValueError):
         return ''
 
     if selector:
-        # Treat selectors that begin with /, ./, or ( as XPath; everything
-        # else as a CSS selector. This is the same convention most lxml
-        # tooling uses.
-        is_xpath = selector.startswith(('/', './', '('))
         try:
-            matches = tree.xpath(selector) if is_xpath else tree.cssselect(selector)
-        except (etree.XPathEvalError, ValueError):
+            matches = compile_selector(selector)(tree)
+        except (etree.XPathError, SelectorError):
             matches = []
-        if not matches:
+        roots = [m for m in matches if isinstance(m, html.HtmlElement)]
+        if not roots:
             return ''
-        roots = matches
     else:
         roots = (
             tree.cssselect('main')
@@ -222,9 +316,10 @@ def extract_visible_text(body_bytes, selector):
 
     parts = []
     for root in roots:
-        for el in root.iter():
-            if el.tag in STRIP_TAGS:
-                el.getparent().remove(el) if el.getparent() is not None else None
+        # Collect first: removing elements while iterating skips some.
+        for el in [e for e in root.iter(*STRIP_TAGS) if e is not root]:
+            if el.getparent() is not None:
+                el.drop_tree()  # unlike remove(), keeps el.tail
         text = root.text_content()
         parts.append(re.sub(r'\s+', ' ', text).strip())
     return '\n'.join(p for p in parts if p)
@@ -238,7 +333,7 @@ def fetch_and_hash(url, selector, report):
     try:
         resp = http_get(url, allow_redirects=True)
     except requests.RequestException as e:
-        report.add('error', 'url_fetch', url, f'fetch failed: {e}')
+        report.add('unverified', 'url_fetch', url, f'fetch failed: {e}')
         return None
     if resp.status_code != 200:
         report.add(
@@ -256,25 +351,52 @@ def fetch_and_hash(url, selector, report):
     return hash_content(text)
 
 
+# --- State -------------------------------------------------------------------
+
 def load_state(path):
+    """The state dict, {} if the file does not exist. A file that
+    exists but cannot be read raises StateError rather than being
+    replaced, which would throw away its history."""
     if not os.path.exists(path):
         return {}
     try:
-        with open(path) as f:
-            return json.load(f)
-    except (OSError, json.JSONDecodeError):
-        return {}
+        with open(path, encoding='utf-8') as f:
+            state = json.load(f)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
+        raise StateError(f'cannot read state file {path}: {e}') from e
+    if not isinstance(state, dict) or not all(isinstance(v, dict) for v in state.values()):
+        raise StateError(f'state file {path} is not a JSON object of per-URL records')
+    return state
 
 
 def save_state(path, state):
-    with open(path, 'w') as f:
-        json.dump(state, f, indent=2, sort_keys=True)
+    """Write via a temporary file and rename, so an interrupted run
+    cannot leave a half-written state file."""
+    directory = os.path.dirname(os.path.abspath(path))
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix='.freshness-', suffix='.tmp')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(state, f, indent=2, sort_keys=True)
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+
+
+def comparable(prior, selector):
+    """Whether the prior hash was made the same way as this run's."""
+    return (
+        prior.get('content_hash') is not None
+        and prior.get('extractor', 1) == EXTRACTOR_VERSION
+        and prior.get('selector') == selector
+    )
 
 
 def compare_against_state(entry, prior, current_hash, report):
     """
-    Emit overactive / stale findings by comparing this run's lastmod and
-    content hash against the prior run's recorded values.
+    Emit overactive / stale / regressed findings by comparing this
+    run's lastmod and content hash against the prior run's recorded
+    values.
     """
     url = entry['loc']
     lastmod = entry['lastmod']
@@ -284,17 +406,17 @@ def compare_against_state(entry, prior, current_hash, report):
     if prior_hash is None or current_hash is None:
         return
 
-    lastmod_advanced = False
-    if lastmod and prior_lastmod and is_valid_lastmod(lastmod) and is_valid_lastmod(prior_lastmod):
-        try:
-            lastmod_advanced = (
-                parse_lastmod_to_datetime(lastmod)
-                > parse_lastmod_to_datetime(prior_lastmod)
+    current_dt = parse_lastmod(lastmod) if lastmod else None
+    prior_dt = parse_lastmod(prior_lastmod) if prior_lastmod else None
+    if current_dt and prior_dt:
+        lastmod_advanced = current_dt > prior_dt
+        if current_dt < prior_dt:
+            report.add(
+                'warning', 'lastmod_regressed', url,
+                f'<lastmod> moved backwards from {prior_lastmod} to {lastmod}',
             )
-        except ValueError:
-            lastmod_advanced = False
-    elif lastmod and not prior_lastmod:
-        lastmod_advanced = True
+    else:
+        lastmod_advanced = bool(current_dt and not prior_lastmod)
 
     content_changed = current_hash != prior_hash
 
@@ -313,6 +435,10 @@ def compare_against_state(entry, prior, current_hash, report):
 
 
 def run(sitemap_url, args, report):
+    # Read the state before fetching anything, so a bad state file
+    # stops the run without spending requests.
+    state = load_state(args.state_file)
+
     raw = fetch_sitemap_bytes(sitemap_url, report)
     if raw is None:
         return None
@@ -333,44 +459,83 @@ def run(sitemap_url, args, report):
                 'no <lastmod> declared for this URL',
             )
 
-    state = load_state(args.state_file)
-    sample = entries[: args.sample]
-    new_state = {}
-    now = datetime.now(timezone.utc).isoformat()
+    new_state = dict(state)
+    now = datetime.now(UTC).isoformat()
+    rebaselined = 0
 
-    for entry in sample:
+    for entry in entries[: args.sample]:
         url = entry['loc']
         current_hash = fetch_and_hash(url, args.selector, report)
+        if current_hash is None:
+            # Keep the prior record, so the next successful fetch is
+            # compared with the last known content and <lastmod>.
+            continue
         prior = state.get(url, {})
-        compare_against_state(entry, prior, current_hash, report)
+        if comparable(prior, args.selector):
+            compare_against_state(entry, prior, current_hash, report)
+        elif prior.get('content_hash') is not None:
+            rebaselined += 1
         new_state[url] = {
             'lastmod': entry['lastmod'],
             'content_hash': current_hash,
+            'selector': args.selector,
+            'extractor': EXTRACTOR_VERSION,
             'last_seen': now,
         }
 
-    # Preserve state for URLs we did not sample this run, so a smaller
-    # sample window does not erase accumulated history.
-    for url, prior in state.items():
-        if url not in new_state:
-            new_state[url] = prior
+    if rebaselined:
+        report.add(
+            'info', 'baseline_reset', None,
+            f'{rebaselined} URL(s) were last hashed with a different '
+            '--selector or extractor version; recorded a new baseline '
+            'instead of comparing',
+        )
 
+    # URLs not sampled this run keep their records, so a smaller
+    # sample window does not erase accumulated history.
     save_state(args.state_file, new_state)
     return new_state
 
 
+def http_url(value):
+    parsed = urllib.parse.urlsplit(value)
+    if parsed.scheme not in ('http', 'https') or not parsed.hostname:
+        raise argparse.ArgumentTypeError(f'not an http(s) URL: {value!r}')
+    return value
+
+
+def non_negative_int(value):
+    try:
+        number = int(value)
+    except ValueError:
+        number = -1
+    if number < 0:
+        raise argparse.ArgumentTypeError(f'expected a whole number >= 0, got {value!r}')
+    return number
+
+
+def selector_arg(value):
+    try:
+        compile_selector(value)
+    except (etree.XPathError, SelectorError) as e:
+        raise argparse.ArgumentTypeError(f'invalid selector {value!r}: {e}') from e
+    return value
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     parser.add_argument(
-        '--sitemap', required=True,
+        '--sitemap', required=True, type=http_url,
         help='Sitemap or sitemap index URL',
     )
     parser.add_argument(
-        '--sample', type=int, default=DEFAULT_SAMPLE_SIZE,
-        help='URLs to fetch and hash this run',
+        '--sample', type=non_negative_int, default=DEFAULT_SAMPLE_SIZE,
+        help='URLs to fetch and hash this run (the first N in the sitemap)',
     )
     parser.add_argument(
-        '--selector',
+        '--selector', type=selector_arg,
         help=(
             'Optional CSS or XPath selector to scope the content hash. '
             'Selectors starting with /, ./, or ( are treated as XPath.'
@@ -384,7 +549,11 @@ def main():
     args = parser.parse_args()
 
     report = Report()
-    run(args.sitemap, args, report)
+    try:
+        run(args.sitemap, args, report)
+    except StateError as e:
+        print(f'error: {e}. Fix or delete it to start a new baseline.', file=sys.stderr)
+        return 2
 
     if args.output:
         with open(args.output, 'w') as f:
@@ -393,8 +562,8 @@ def main():
         json.dump(report.to_dict(), sys.stdout, indent=2)
         print()
 
-    sys.exit(1 if report.has_errors else 0)
+    return report.exit_code()
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())
