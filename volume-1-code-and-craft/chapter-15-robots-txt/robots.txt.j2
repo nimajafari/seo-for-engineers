@@ -22,7 +22,10 @@
       def _raise(message):
           raise RuntimeError(message)
 
-      env = jinja2.Environment(undefined=jinja2.StrictUndefined)
+      env = jinja2.Environment(
+          undefined=jinja2.StrictUndefined,
+          trim_blocks=True,  # no blank line where the {% if %} tags were
+      )
       env.globals["fail"] = _raise
 
   Render with the `environment` variable set, e.g.:
@@ -39,5 +42,5 @@ Sitemap: https://www.example.com/sitemap.xml
 User-agent: *
 Disallow: /
 {% else %}
-{{ fail("robots.txt template rendered without a known environment: " + environment) }}
+{{ fail("robots.txt template rendered without a known environment: " ~ environment) }}
 {% endif %}

@@ -24,9 +24,11 @@ behavior:
    that what is being served matches what was expected. Designed as
    the final step of the deploy pipeline.
 
-All four scripts share the same assertion-suite format
-(`tests/robots-tests.yaml`), so adding a new must-be-crawlable or
-must-be-blocked URL only requires editing one file.
+The two Python scripts read the same assertion suite
+(`tests/robots-tests.yaml`). The Node.js and Bash scripts carry the
+suite's Googlebot URLs inline; when you add a must-be-crawlable or
+must-be-blocked URL, add it to all three files. The pytest suite fails
+if the inline lists drift from the YAML file.
 
 Two further reference artifacts cover the *generation and serving*
 side, which the four scripts above only verify:
@@ -63,9 +65,9 @@ The Bash parser check also needs Google's `robots` binary; see
 
 For most teams, `robots-ci-check.py` plus
 `robots-post-deploy-smoke.py` is the recommended pair. The Python
-parser is faithful to RFC 9309 and Google's same-token merge
-extension, the sanity checks catch the failure modes most likely to
-ship, and the post-deploy smoke test catches the catastrophic
+parser is a port of Google's open-source parser, and its test suite
+checks it against Google's binary (see [Tests](#tests)). The sanity
+checks catch the failure modes most likely to ship, and the post-deploy smoke test catches the catastrophic
 pattern (a staging file served on production) that no pre-deploy
 gate can detect.
 
@@ -92,26 +94,42 @@ the `robots-parser` npm package. The file is configured for
 script for your origin.
 
 Usage (dependencies installed in Setup):
+
+```bash
 node check-robots-nodejs.mjs                  # uses public/robots.txt
 node check-robots-nodejs.mjs path/to/file     # explicit path
+```
 
-The script exits non-zero on any failure. It runs in well under a
-second on a typical `robots.txt`.
+The script exits 1 on any failed check and 2 when the file or the
+`robots-parser` package is missing. Every URL must be on the script's
+`ORIGIN`: `robots-parser` cannot answer for other origins, and the
+script reports such a URL as a failure rather than letting it pass. It
+runs in well under a second on a typical `robots.txt`.
 
 ### `check-robots-google-parser.sh`
 
 A Bash script that wraps the `robots` binary built from
 [github.com/google/robotstxt](https://github.com/google/robotstxt).
 The binary takes a `robots.txt` path, a user-agent token, and a URL,
-and prints `ALLOWED` or `DISALLOWED`. The script iterates over
-hard-coded lists of URLs and fails if any assertion does not match.
+prints `user-agent '<agent>' with URI '<url>': ALLOWED` (or
+`DISALLOWED`), and exits 0 when the URL is allowed and 1 when it is
+disallowed. The script iterates over hard-coded lists of URLs, decides
+on that exit code, and fails if any assertion does not match or the
+binary reports an error.
 
-Usage.
+Usage:
+
+```bash
 ./check-robots-google-parser.sh                # uses public/robots.txt
 ./check-robots-google-parser.sh path/to/file   # explicit path
 
-The script exits non-zero on any failure. See *Installing the Google
-parser* below for the build step.
+# Use a binary that is not on PATH
+ROBOTS_BIN=/opt/robotstxt/robots ./check-robots-google-parser.sh path/to/file
+```
+
+The script exits 1 on any failed assertion and 2 when the file or the
+binary is missing. See *Installing the Google parser* below for the
+build step.
 
 ### `robots-ci-check.py`
 
@@ -121,22 +139,35 @@ rules. The script takes a `robots.txt` file (or fetches a live one
 from a URL) and a YAML or JSON test file declaring which URLs must
 be crawlable and which must be blocked, for which user-agents.
 
-The script implements the following parser behaviors from RFC 9309
-and Google's documented extensions:
+The parser is a port of Google's open-source parser
+([`robots.cc`](https://github.com/google/robotstxt/blob/master/robots.cc)),
+which implements RFC 9309 plus Google's own leniencies:
 
-- **Group selection.** The crawler selects exactly one group, the
-  one whose `User-agent` token most specifically matches its own.
-  Same-token duplicate groups are merged. Different tokens, including
-  `*`, are not merged.
-- **Rule precedence.** Within the selected group, the rule whose
-  path pattern has the greatest number of literal characters (after
-  wildcard expansion) wins. Ties are broken in favor of `Allow` over
-  `Disallow`.
+- **Group selection.** A crawler's product token (the leading run of
+  letters, `-`, and `_`, so `Googlebot/2.1` is `googlebot`) must equal
+  a `User-agent` value's token, ignoring case. There is no substring
+  or prefix matching: `User-agent: bot` does not apply to Googlebot,
+  and `Googlebot-Image` does not fall back to a `Googlebot` group.
+  Every group that names the crawler is merged; the `*` groups are
+  used only when none does.
+- **Grouping.** Consecutive `User-agent` lines form one group, and a
+  group ends only at a `User-agent` line that follows an `Allow` or
+  `Disallow`. Blank lines, `Sitemap:`, and unknown lines such as
+  `Crawl-delay:` do not end a group.
+- **Rule precedence.** The matching rule with the longest pattern wins,
+  counting every octet including `*` and `$`. Ties go to `Allow`. An
+  `Allow` for `.../index.html` also covers `.../`.
 - **Wildcard semantics.** `*` matches zero or more of any character.
-  `$` anchors the pattern to the end of the URL path. No other
-  characters are special.
+  `$` anchors the end of the URL path only as the last character of a
+  pattern; elsewhere it is literal. Patterns without a final `$` are
+  prefix matches.
+- **Encoding.** Non-ASCII characters in patterns are percent-encoded
+  as UTF-8, and `%xx` escapes are upper-cased, before matching. URLs in
+  the assertion suite must already be percent-encoded.
+- **Leniency.** A UTF-8 BOM is skipped, lines can end in LF, CR, or
+  CRLF, a missing colon is accepted (`Disallow /x`), and common typos
+  (`Dissallow`, `useragent`) are accepted.
 - **Empty `Disallow:` is a no-op.** `Disallow: /` blocks everything.
-  Patterns without `$` are prefix matches.
 - **Sitemap directives.** Parsed but not used for the allow/block
   decision (sitemaps are not user-agent scoped).
 - **Comments and whitespace.** `#` introduces a comment. Whitespace
@@ -145,48 +176,64 @@ and Google's documented extensions:
 The script also runs the following sanity checks on the file itself,
 independent of the assertion suite.
 
-- The file is well-formed UTF-8 with no BOM (warning, not error).
-- No catch-all `Disallow: /` exists under a `User-agent: *` group
-  unless explicitly opted in via `--allow-catch-all-disallow`.
-- All `Sitemap:` directives are absolute URLs.
+- The file is under Google's 500 KiB limit (error).
+- The file is valid UTF-8 with no BOM (warnings, not errors).
+- No catch-all `Disallow: /` (or `/*`) exists in a `User-agent: *` or
+  `User-agent: Googlebot` group unless explicitly opted in via
+  `--allow-catch-all-disallow`.
+- All `Sitemap:` directives are absolute `http(s)` URLs.
 - No `Crawl-delay` directive targeted at a Googlebot user-agent
   token (warning: Google does not honor it).
-- No CSS, JavaScript, or framework asset path appears to be blocked
-  for Googlebot. The script flags `Disallow` rules whose path
-  matches `*.css$`, `*.js$`, `/static/`, `/assets/`, `/_next/`,
-  `/_nuxt/`, or `/build/` and reports them as warnings.
+- Googlebot can fetch typical CSS, JavaScript, and framework asset
+  paths (`/static/`, `/assets/`, `/_next/static/`, `/_nuxt/`,
+  `/build/`, and `.css`/`.js` files). Each is checked as a URL with
+  the full rules, so an `Allow` that re-opens assets counts; blocked
+  paths are reported in one warning.
+- Lines Google accepts but other crawlers may not (typos, missing
+  colons), rules before any `User-agent` line (which apply to no
+  crawler), and `Noindex:`-style directives Google ignores are
+  reported as warnings with their line numbers.
 
-Usage.
-Validate the local file against an assertion suite
-python robots-ci-check.py 
---robots public/robots.txt 
---tests tests/robots-tests.yaml
-Fetch and validate the live production file
-python robots-ci-check.py 
---robots-url https://www.example.com/robots.txt 
---tests tests/robots-tests.yaml
-Validate without an assertion suite (sanity checks only)
+Usage:
+
+```bash
+# Validate the local file against an assertion suite
+python robots-ci-check.py \
+  --robots public/robots.txt \
+  --tests tests/robots-tests.yaml
+
+# Fetch and validate the live production file
+python robots-ci-check.py \
+  --robots-url https://www.example.com/robots.txt \
+  --tests tests/robots-tests.yaml
+
+# Validate without an assertion suite (sanity checks only)
 python robots-ci-check.py --robots public/robots.txt
-Allow a deliberate catch-all Disallow (e.g. for a staging origin)
-python robots-ci-check.py 
---robots public/robots-staging.txt 
---allow-catch-all-disallow
-Write a JSON report for CI dashboard ingestion
-python robots-ci-check.py 
---robots public/robots.txt 
---tests tests/robots-tests.yaml 
---output report.json
+
+# Allow a deliberate catch-all Disallow (e.g. for a staging origin)
+python robots-ci-check.py \
+  --robots public/robots-staging.txt \
+  --allow-catch-all-disallow
+
+# Write a JSON report for CI dashboard ingestion
+python robots-ci-check.py \
+  --robots public/robots.txt \
+  --tests tests/robots-tests.yaml \
+  --output report.json
+```
 
 Assertion suite format. A YAML or JSON file with two top-level keys,
 `allowed` and `blocked`, each containing a list of objects with
 `user_agent` and `url` fields. See `tests/robots-tests.yaml` for the
-shipping example.
+shipping example. A suite with any other shape is rejected with exit
+code 2.
 
-The script exits non-zero if any error-severity finding is reported,
-which makes it suitable as a pre-deploy gate in CI. Warning-severity
-findings (catch-all in staging, blocked asset paths) are reported
-but do not fail the build by default; pass `--strict` to promote
-warnings to errors.
+The script exits 1 if any error-severity finding is reported, which
+makes it suitable as a pre-deploy gate in CI, and 2 if the
+`robots.txt` or the suite cannot be read (a missing file, or a URL
+that does not return 200). Warning-severity findings (blocked asset
+paths, BOMs, typos) are reported but do not fail the build by
+default; pass `--strict` to promote warnings to errors.
 
 ### `robots-post-deploy-smoke.py`
 
@@ -198,9 +245,10 @@ malformed, or serving the wrong content.
 
 The script implements the following post-deploy assertions.
 
-- **The file is reachable.** HTTP `200` with a body. The script
-  reports the HTTP status, the `Content-Type` header, and the
-  response size.
+- **The file is reachable.** HTTP `200`. A non-200 status is an
+  error, and an empty body is a warning (it allows every crawler
+  everywhere, which is rarely what a deploy meant to ship). The body
+  is read as UTF-8, whatever charset the `Content-Type` names.
 - **The `Content-Type` is correct.** The header must be
   `text/plain` (with an optional charset suffix). Other types are
   flagged as warnings because some crawlers handle them
@@ -223,38 +271,66 @@ The script implements the following post-deploy assertions.
   live file.
 - **The file is also reachable on non-canonical hosts.** If
   `--also-check` URLs are passed (e.g. the non-`www` apex, an HTTP
-  variant), the script asserts each returns either a valid file or
-  a `301` redirecting to the canonical host's `robots.txt`.
+  variant), the script follows each one's redirects, up to the five
+  hops Google follows, and asserts that the chain ends at the
+  canonical `robots.txt` URL. A host that serves its own file instead
+  must let Googlebot crawl its root.
 
-Usage.
-Minimal post-deploy smoke test
-python robots-post-deploy-smoke.py 
---robots-url https://www.example.com/robots.txt
-Verify the deployed file matches the file in the build artifact
-python robots-post-deploy-smoke.py 
---robots-url https://www.example.com/robots.txt 
---expected-hash "$(sha256sum public/robots.txt | awk '{print $1}')"
-Run assertion suite against the live file
-python robots-post-deploy-smoke.py 
---robots-url https://www.example.com/robots.txt 
---tests tests/robots-tests.yaml
-Verify alternative hosts redirect to the canonical robots.txt
-python robots-post-deploy-smoke.py 
---robots-url https://www.example.com/robots.txt 
---also-check https://example.com/robots.txt 
---also-check http://example.com/robots.txt
+Usage:
+
+```bash
+# Minimal post-deploy smoke test
+python robots-post-deploy-smoke.py \
+  --robots-url https://www.example.com/robots.txt
+
+# Verify the deployed file matches the file in the build artifact
+python robots-post-deploy-smoke.py \
+  --robots-url https://www.example.com/robots.txt \
+  --expected-hash "$(sha256sum public/robots.txt | awk '{print $1}')"
+
+# Run assertion suite against the live file
+python robots-post-deploy-smoke.py \
+  --robots-url https://www.example.com/robots.txt \
+  --tests tests/robots-tests.yaml
+
+# Verify alternative hosts redirect to the canonical robots.txt
+python robots-post-deploy-smoke.py \
+  --robots-url https://www.example.com/robots.txt \
+  --also-check https://example.com/robots.txt \
+  --also-check http://example.com/robots.txt
+```
+
+The script exits 1 on any error finding and 2 on a usage error or an
+unreadable assertion suite.
 
 ## Installing the Google parser
 
 The `robots` binary used by `check-robots-google-parser.sh` is built
-from source. One-time setup, on Linux or macOS:
+from source with CMake, which downloads Abseil during the configure
+step. One-time setup, on Linux or macOS:
+
+```bash
 git clone https://github.com/google/robotstxt.git
 cd robotstxt
-mkdir build && cd build
-cmake -DROBOTS_BUILD_TESTS=OFF -DCMAKE_BUILD_TYPE=Release ..
-make
-sudo cp robots /usr/local/bin/
-robots --help
+cmake -S . -B c-build -DROBOTS_BUILD_TESTS=OFF -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CXX_FLAGS=-std=c++17 -DCMAKE_INSTALL_RPATH=/usr/local/lib
+cmake --build c-build
+sudo cmake --install c-build --prefix /usr/local
+robots --help   # prints usage and exits 2
+```
+
+A few details matter here:
+
+- **Install, don't copy.** The `robots` binary is linked against
+  `librobots` (a shared library), so `cmake --install` puts both in
+  place and `CMAKE_INSTALL_RPATH` tells the binary where to find the
+  library. Copying the binary alone works only until the build
+  directory is deleted.
+- **C++17.** Current Abseil requires C++17, which Apple's clang does
+  not use by default, so pass the standard flag.
+- **The build directory name.** The repository contains a Bazel
+  `BUILD` file, so on macOS's case-insensitive file system
+  `mkdir build` fails; use another name, such as `c-build` above.
 
 For containerized CI, the simplest approach is a multi-stage
 Dockerfile that builds the binary once and copies it into a minimal
@@ -266,16 +342,22 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential cmake git ca-certificates && \
     rm -rf /var/lib/apt/lists/*
 RUN git clone --depth 1 https://github.com/google/robotstxt.git /src
-WORKDIR /src/build
-RUN cmake -DROBOTS_BUILD_TESTS=OFF -DCMAKE_BUILD_TYPE=Release .. && make
+WORKDIR /src
+RUN cmake -S . -B c-build -DROBOTS_BUILD_TESTS=OFF -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_CXX_FLAGS=-std=c++17 -DCMAKE_INSTALL_RPATH=/usr/local/lib && \
+    cmake --build c-build && \
+    cmake --install c-build --prefix /usr/local
 
 FROM debian:bookworm-slim
-COPY --from=builder /src/build/robots /usr/local/bin/robots
+COPY --from=builder /usr/local/bin/robots /usr/local/bin/robots
+COPY --from=builder /usr/local/lib/librobots.so /usr/local/lib/
 ENTRYPOINT ["robots"]
 ```
 
-The resulting image is under 100 MB and the parser invocation is
-sub-second.
+The binary and its library add well under 1 MB to the
+`debian:bookworm-slim` base image, and the parser invocation is
+sub-second. Run it with the file mounted, for example
+`docker run --rm -v "$PWD/public/robots.txt:/robots.txt:ro" <image> /robots.txt Googlebot https://www.example.com/`.
 
 ## Wiring into CI
 
@@ -367,15 +449,41 @@ the build loudly instead of silently falling through to
 
 `fail` is **not** a built-in Jinja2 function; register it as a global
 on the environment before rendering (the template's header comment
-shows the three-line setup). Render with the `environment` variable
+shows the setup, with `trim_blocks=True` so the output does not start
+with a blank line). Render with the `environment` variable
 set, e.g. `render(environment="production")`.
 
-Both files are reference configuration, not runnable scripts, so they
-are not part of the `make` smoke-test target for this chapter. Their
+Both files are reference configuration, not runnable scripts. The
+pytest suite renders the template for each environment and reads the
+bodies out of the nginx `map`, and runs `robots-ci-check.py`'s sanity
+checks on them. Their
 content should still flow through the verification scripts above: the
 body `serve-robots-nginx.conf` serves, or the file `robots.txt.j2`
 renders, is exactly what `robots-ci-check.py` and
 `robots-post-deploy-smoke.py` should be pointed at.
+
+## Tests
+
+The `tests/` directory holds an offline pytest suite for the Python
+scripts, the Bash wrapper (run with a stand-in for Google's binary),
+the Jinja template, and the nginx `map`; live fetches go to a local
+HTTP server. `check-robots-nodejs.test.js` is a `node:test` suite that
+uses a stand-in for `robots-parser`, so it needs no `npm install`.
+
+```bash
+python -m pytest -q          # with the virtualenv active
+node --test
+```
+
+`tests/test_robots_ci_check.py` includes a table of edge cases with
+the answers Google's parser gives. When the `robots` binary is on
+`PATH` (or `ROBOTS_BIN` points at it), the suite also runs every case
+through the binary to confirm those answers; otherwise those tests are
+skipped.
+
+From the repository root, `make test CHAPTER=chapter-15-robots-txt`
+runs the Python suite, and `make test-js-chapter-15-robots-txt` the
+Node one.
 
 ## Primary sources
 
