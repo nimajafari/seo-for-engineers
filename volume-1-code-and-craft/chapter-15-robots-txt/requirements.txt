@@ -1,3 +1,4 @@
-requests>=2.32.0
-PyYAML>=6.0
-pytest>=8.0.0
+requests>=2.34.2
+PyYAML>=6.0.4
+Jinja2>=3.1.6
+pytest>=9.2.0
