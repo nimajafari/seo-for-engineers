@@ -47,7 +47,7 @@ TS_CHAPTERS := \
   chapter-19-headless
 
 # Chapters with Node (node:test) unit tests and/or browser-side JS
-# modules. The rule node --check's every *.js (syntax smoke, no module
+# modules. The rule node --check's every *.js and *.mjs (syntax smoke, no module
 # resolution) and runs node --test where suites exist; both work with no
 # install step, since the suites import only node:test/node:assert and a
 # sibling module.
@@ -60,7 +60,8 @@ JS_CHAPTERS := \
   chapter-09-structured-data \
   chapter-10-internal-linking \
   chapter-11-internationalization \
-  chapter-12-url-design
+  chapter-12-url-design \
+  chapter-15-robots-txt
 
 # Chapters with shell-script smoke tests.
 SH_CHAPTERS := \
@@ -197,7 +198,7 @@ test-js-$(1):
 	  if ! command -v node >/dev/null 2>&1; then \
 	    echo "  node not installed; skipping JavaScript checks"; \
 	  else \
-	    for f in *.js; do \
+	    for f in *.js *.mjs; do \
 	      [ -f "$$$$f" ] || continue; \
 	      node --check "$$$$f" && echo "  ✓ $$$$f parses" \
 	        || (echo "  ✗ $$$$f failed to parse" && exit 1); \
