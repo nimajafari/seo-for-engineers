@@ -7,63 +7,90 @@
 // Usage:
 //   node check-robots-nodejs.mjs [path/to/robots.txt]
 //
-// If no path is given, defaults to public/robots.txt.
+// If no path is given, defaults to public/robots.txt. Exits 0 when
+// every check passes, 1 when any fails, and 2 when the file or the
+// robots-parser package is missing.
 //
 // Install dependency first:
-//   npm install robots-parser
+//   npm install
+//
+// Keep the URL lists in sync with the Googlebot entries in
+// tests/robots-tests.yaml (the pytest suite checks that they match).
 
-import { readFileSync, existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { argv, exit } from 'node:process';
-import robotsParser from 'robots-parser';
+import { fileURLToPath } from 'node:url';
 
-const robotsFile = argv[2] || 'public/robots.txt';
+// Every URL below must be on this origin: robots-parser answers
+// `undefined` for URLs on any other origin.
+export const ORIGIN = 'https://www.example.com';
+export const USER_AGENT = 'Googlebot';
 
-if (!existsSync(robotsFile)) {
-  console.error(`FAIL: robots.txt not found at ${robotsFile}`);
-  exit(1);
-}
+export const MUST_BE_CRAWLABLE = [
+  '/',
+  '/products/',
+  '/products/category/shoes',
+  '/blog/',
+  '/sitemap.xml',
+  '/static/app.css',
+  '/static/app.js',
+].map((path) => ORIGIN + path);
 
-const robotsContent = readFileSync(robotsFile, 'utf8');
-const robots = robotsParser(
-  'https://www.example.com/robots.txt',
-  robotsContent,
-);
+export const MUST_BE_BLOCKED = [
+  '/admin/',
+  '/admin/users',
+  '/cart',
+  '/account/settings',
+  '/search?q=anything',
+].map((path) => ORIGIN + path);
 
-const mustBeCrawlable = [
-  'https://www.example.com/',
-  'https://www.example.com/products/',
-  'https://www.example.com/products/category/shoes',
-  'https://www.example.com/blog/',
-  'https://www.example.com/sitemap.xml',
-  'https://www.example.com/static/app.css',
-  'https://www.example.com/static/app.js',
-];
-
-const mustBeBlocked = [
-  'https://www.example.com/admin/',
-  'https://www.example.com/cart',
-  'https://www.example.com/account/settings',
-];
-
-let failed = 0;
-
-for (const url of mustBeCrawlable) {
-  if (!robots.isAllowed(url, 'Googlebot')) {
-    console.error(`FAIL: ${url} should be crawlable by Googlebot`);
-    failed++;
+// Run every check against a parsed robots.txt (anything with
+// robots-parser's isAllowed(url, ua)). Returns failure messages.
+export function runChecks(robots, {
+  crawlable = MUST_BE_CRAWLABLE,
+  blocked = MUST_BE_BLOCKED,
+  userAgent = USER_AGENT,
+} = {}) {
+  const failures = [];
+  const verdict = (url) => {
+    const allowed = robots.isAllowed(url, userAgent);
+    if (allowed === undefined) {
+      failures.push(`${url} is not on ${ORIGIN}, so robots-parser cannot check it`);
+    }
+    return allowed;
+  };
+  for (const url of crawlable) {
+    if (verdict(url) === false) failures.push(`${url} should be crawlable by ${userAgent}`);
   }
-}
-
-for (const url of mustBeBlocked) {
-  if (robots.isAllowed(url, 'Googlebot')) {
-    console.error(`FAIL: ${url} should be blocked for Googlebot`);
-    failed++;
+  for (const url of blocked) {
+    if (verdict(url) === true) failures.push(`${url} should be blocked for ${userAgent}`);
   }
+  return failures;
 }
 
-if (failed > 0) {
-  console.error(`\n${failed} robots.txt check(s) failed`);
-  exit(1);
+async function main(robotsFile) {
+  if (!existsSync(robotsFile)) {
+    console.error(`FAIL: robots.txt not found at ${robotsFile}`);
+    return 2;
+  }
+  let robotsParser;
+  try {
+    ({ default: robotsParser } = await import('robots-parser'));
+  } catch {
+    console.error('FAIL: the robots-parser package is not installed; run `npm install`.');
+    return 2;
+  }
+  const robots = robotsParser(`${ORIGIN}/robots.txt`, readFileSync(robotsFile, 'utf8'));
+  const failures = runChecks(robots);
+  for (const message of failures) console.error(`FAIL: ${message}`);
+  if (failures.length > 0) {
+    console.error(`\n${failures.length} robots.txt check(s) failed`);
+    return 1;
+  }
+  console.log('OK: all robots.txt checks passed');
+  return 0;
 }
 
-console.log('OK: all robots.txt checks passed');
+if (argv[1] && fileURLToPath(import.meta.url) === argv[1]) {
+  exit(await main(argv[2] || 'public/robots.txt'));
+}
