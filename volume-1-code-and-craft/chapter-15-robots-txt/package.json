@@ -5,9 +5,13 @@
   "type": "module",
   "private": true,
   "scripts": {
-    "check": "node check-robots-nodejs.mjs"
+    "check": "node check-robots-nodejs.mjs",
+    "test": "node --test"
   },
   "dependencies": {
-    "robots-parser": "^3.0.1"
+    "robots-parser": "^3.1.0"
+  },
+  "engines": {
+    "node": ">=20"
   }
 }
