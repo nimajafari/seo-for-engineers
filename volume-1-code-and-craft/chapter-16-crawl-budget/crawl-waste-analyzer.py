@@ -21,6 +21,8 @@ as worth tracking on every run:
 Output is JSON. A human-readable summary is also written to stderr.
 The script makes no policy recommendations; it produces the data the
 chapter's decision framework operates on.
+
+Exit codes: 0 the report was written, 2 usage error or unreadable log.
 """
 
 import argparse
@@ -36,6 +38,7 @@ from dataclasses import dataclass, field
 DEFAULT_SOFT_404_THRESHOLD = 1024
 DEFAULT_TOP_PATTERNS = 50
 DEFAULT_TOP_PARAMETERS = 50
+MAX_SOFT_404_REPORTED = 200
 
 ASSET_PATH_RE = re.compile(
     r'\.(?:css|js|mjs|map|png|jpe?g|gif|svg|webp|avif|ico|woff2?|ttf|otf|eot)'
@@ -47,7 +50,10 @@ ASSET_DIR_RE = re.compile(
     re.IGNORECASE,
 )
 
-QUOTED_RE = re.compile(r'"([^"]*)"')
+# A double-quoted log field; Apache escapes a quote inside it as \".
+QUOTED_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
+FIELD_RE = re.compile(r'\S+')
+REQUEST_RE = re.compile(r'^([A-Z]+) (\S+)(?: HTTP/[0-9.]+)?$')
 
 
 @dataclass
@@ -58,67 +64,100 @@ class PatternStats:
     response_times: list = field(default_factory=list)
 
 
+@dataclass
+class Hit:
+    status: int
+    url: str
+    size: int | None
+    rtime: float | None
+    method: str | None = None
+
+
 def open_log(path):
-    if path.endswith('.gz'):
+    with open(path, 'rb') as f:
+        magic = f.read(2)
+    if magic == b'\x1f\x8b':
         return gzip.open(path, 'rt', encoding='utf-8', errors='replace')
-    return open(path, 'r', encoding='utf-8', errors='replace')
+    return open(path, encoding='utf-8', errors='replace')
+
+
+def log_field(line, index):
+    """Return a field of a log line by 1-indexed whitespace position,
+    counted from the end when negative. A field that opens a quoted
+    string runs to the closing quote. None if there is no such field."""
+    matches = list(FIELD_RE.finditer(line))
+    try:
+        m = matches[index - 1 if index > 0 else index]
+    except IndexError:
+        return None
+    if line[m.start()] == '"':
+        quoted = QUOTED_RE.match(line, m.start())
+        if quoted:
+            return quoted.group(1)
+    return m.group()
 
 
 def parse_line(line, status_field, url_field, size_field, rtime_field):
     """
-    Extract (status, url, size, response_time) from a log line.
+    Extract a Hit (status, url, size, response_time, method) from a log
+    line, or None if the line has no status or URL.
 
     Defaults assume NCSA combined log format with response time
     appended:
       $remote_addr - - [$time_local] "$request" $status $body_bytes
       "$referrer" "$user_agent" $request_time
 
-    The URL is the second token inside the quoted request string
-    ("METHOD URL HTTP/1.1"). All other fields are whitespace-tokenized.
+    Fields are numbered by whitespace position, so in that format the
+    status is field 9 and the size field 10. The response time follows
+    a User-Agent of varying length, so address it from the end (-1).
+    The URL is taken from the quoted request string ("METHOD URL
+    HTTP/1.1"), falling back to url_field.
     """
-    tokens = line.split()
-    if len(tokens) < max(status_field, url_field, size_field):
-        return None
-
-    quoted = QUOTED_RE.findall(line)
-    if not quoted:
-        return None
-
-    url = None
-    for q in quoted:
-        parts = q.split()
-        if len(parts) >= 2 and parts[0].isupper() and parts[0].isalpha():
-            url = parts[1]
+    method = url = None
+    for q in QUOTED_RE.findall(line):
+        m = REQUEST_RE.match(q)
+        if m:
+            method, url = m.groups()
             break
     if url is None and url_field is not None:
-        try:
-            url = tokens[url_field - 1]
-        except IndexError:
-            return None
-    if url is None:
+        url = log_field(line, url_field)
+    if not url:
         return None
 
     try:
-        status = int(tokens[status_field - 1])
-    except (ValueError, IndexError):
+        status = int(log_field(line, status_field))
+    except (TypeError, ValueError):
         return None
 
-    size = 0
-    try:
-        raw_size = tokens[size_field - 1]
-        if raw_size not in ('-', ''):
-            size = int(raw_size)
-    except (ValueError, IndexError):
+    # '-' is how the common log format writes a zero-byte body.
+    raw_size = log_field(line, size_field)
+    if raw_size == '-':
         size = 0
+    else:
+        try:
+            size = int(raw_size)
+        except (TypeError, ValueError):
+            size = None
 
     rtime = None
     if rtime_field is not None:
         try:
-            rtime = float(tokens[rtime_field - 1])
-        except (ValueError, IndexError):
+            rtime = float(log_field(line, rtime_field))
+        except (TypeError, ValueError):
             rtime = None
 
-    return status, url, size, rtime
+    return Hit(status, url, size, rtime, method)
+
+
+def _split_target(url):
+    """(path, query) of a request target. An origin-form target such as
+    //products/x is a path: urlsplit would read 'products' as a host."""
+    if url.startswith('/'):
+        rest = url.split('#', 1)[0]
+        path, _, query = rest.partition('?')
+        return path, query
+    parsed = urllib.parse.urlsplit(url)
+    return parsed.path, parsed.query
 
 
 def url_pattern(url):
@@ -127,16 +166,15 @@ def url_pattern(url):
     the path alone; faceted-aggregation (per-segment templating) is
     Chapter 17's concern, not chapter 16's.
     """
-    parsed = urllib.parse.urlsplit(url)
-    return parsed.path or '/'
+    return _split_target(url)[0] or '/'
 
 
 def parameters(url):
-    parsed = urllib.parse.urlsplit(url)
-    if not parsed.query:
+    query = _split_target(url)[1]
+    if not query:
         return []
     return [name for name, _ in urllib.parse.parse_qsl(
-        parsed.query, keep_blank_values=True
+        query, keep_blank_values=True
     )]
 
 
@@ -178,48 +216,58 @@ def percentile(values, p):
 
 
 def analyze(args):
+    """Build the report. Raises OSError/EOFError if the log is unreadable."""
     status_counter = Counter()
     pattern_stats: dict[str, PatternStats] = defaultdict(PatternStats)
     parameter_counter = Counter()
-    soft_404_candidates = []
+    # url -> {'url', 'size' (smallest seen), 'hits'}
+    soft_404_candidates = {}
+    all_response_times = []
     asset_requests = 0
     total_requests = 0
     unparseable = 0
 
     with open_log(args.log) as f:
         for line in f:
-            parsed = parse_line(
+            hit = parse_line(
                 line, args.status_field, args.url_field,
                 args.size_field, args.rtime_field,
             )
-            if parsed is None:
+            if hit is None:
                 unparseable += 1
                 continue
-            status, url, size, rtime = parsed
             total_requests += 1
 
-            bucket = status_bucket(status)
+            bucket = status_bucket(hit.status)
             status_counter[bucket] += 1
 
-            pattern = url_pattern(url)
+            pattern = url_pattern(hit.url)
             stats = pattern_stats[pattern]
             stats.requests += 1
-            stats.bytes_total += size
+            stats.bytes_total += hit.size or 0
             stats.status_counts[bucket] += 1
-            if rtime is not None:
-                stats.response_times.append(rtime)
+            if hit.rtime is not None:
+                stats.response_times.append(hit.rtime)
+                all_response_times.append(hit.rtime)
 
-            for param in parameters(url):
+            for param in parameters(hit.url):
                 parameter_counter[param] += 1
 
-            if is_asset(url):
+            if is_asset(hit.url):
                 asset_requests += 1
 
-            if status == 200 and size and size < args.soft_404_threshold:
-                soft_404_candidates.append({
-                    'url': url,
-                    'size': size,
-                })
+            # A HEAD response has no body, so its size says nothing.
+            if (
+                hit.status == 200
+                and hit.method != 'HEAD'
+                and hit.size is not None
+                and hit.size < args.soft_404_threshold
+            ):
+                entry = soft_404_candidates.setdefault(
+                    hit.url, {'url': hit.url, 'size': hit.size, 'hits': 0},
+                )
+                entry['size'] = min(entry['size'], hit.size)
+                entry['hits'] += 1
 
     top_patterns = sorted(
         pattern_stats.items(), key=lambda kv: kv[1].requests, reverse=True,
@@ -248,13 +296,14 @@ def analyze(args):
     ]
 
     soft_404_report = sorted(
-        soft_404_candidates, key=lambda x: x['size']
-    )[:200]
+        soft_404_candidates.values(), key=lambda x: (x['size'], -x['hits'], x['url']),
+    )[:MAX_SOFT_404_REPORTED]
 
     report = {
         'totals': {
             'requests': total_requests,
             'unparseable': unparseable,
+            'soft_404_candidate_urls': len(soft_404_candidates),
         },
         'status_distribution': {
             bucket: {
@@ -271,6 +320,11 @@ def analyze(args):
         'top_parameters': top_parameter_report,
         'soft_404_candidates': soft_404_report,
     }
+    if all_response_times:
+        report['ttfb_site'] = {
+            'p50': percentile(all_response_times, 50),
+            'p95': percentile(all_response_times, 95),
+        }
 
     return report
 
@@ -281,6 +335,11 @@ def write_summary(report, stream):
     stream.write('-' * 60 + '\n')
     stream.write(f'total requests:    {totals["requests"]:>10}\n')
     stream.write(f'unparseable lines: {totals["unparseable"]:>10}\n')
+    if totals['requests'] == 0 and totals['unparseable']:
+        stream.write(
+            'warning: no line could be parsed; check --status-field and '
+            '--size-field against your log format\n'
+        )
 
     stream.write('\nstatus distribution\n')
     for bucket, info in report['status_distribution'].items():
@@ -293,6 +352,10 @@ def write_summary(report, stream):
         f'\nasset share:       {asset["requests"]:>10}  '
         f'{asset["share"] * 100:>6.2f}%\n'
     )
+
+    if 'ttfb_site' in report:
+        site = report['ttfb_site']
+        stream.write(f'site response time: p50={site["p50"]:.3f}  p95={site["p95"]:.3f}\n')
 
     stream.write('\ntop 10 URL patterns by crawl volume\n')
     for entry in report['top_patterns'][:10]:
@@ -308,48 +371,82 @@ def write_summary(report, stream):
     for entry in report['top_parameters'][:10]:
         stream.write(f'  {entry["count"]:>8}  {entry["parameter"]}\n')
 
-    candidates = report['soft_404_candidates']
-    stream.write(f'\nsoft-404 candidates: {len(candidates)}\n')
+    stream.write(f'\nsoft-404 candidate URLs: {totals["soft_404_candidate_urls"]}\n')
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def field_index(value):
+    try:
+        index = int(value)
+    except ValueError:
+        index = 0
+    if index == 0:
+        raise argparse.ArgumentTypeError(
+            f'expected a 1-indexed field number, or negative to count from the end: {value!r}'
+        )
+    return index
+
+
+def non_negative_int(value):
+    try:
+        number = int(value)
+    except ValueError:
+        number = -1
+    if number < 0:
+        raise argparse.ArgumentTypeError(f'expected a whole number >= 0: {value!r}')
+    return number
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     parser.add_argument('--log', required=True,
-                        help='Path to verified Googlebot log (plain or .gz)')
+                        help='Path to verified Googlebot log (plain or gzip)')
     parser.add_argument('--output',
                         help='Write JSON report to this file (default stdout)')
-    parser.add_argument('--top-patterns', type=int,
+    parser.add_argument('--top-patterns', type=non_negative_int,
                         default=DEFAULT_TOP_PATTERNS,
                         help='Number of URL patterns to report')
-    parser.add_argument('--top-parameters', type=int,
+    parser.add_argument('--top-parameters', type=non_negative_int,
                         default=DEFAULT_TOP_PARAMETERS,
                         help='Number of URL parameters to report')
-    parser.add_argument('--soft-404-threshold', type=int,
+    parser.add_argument('--soft-404-threshold', type=non_negative_int,
                         default=DEFAULT_SOFT_404_THRESHOLD,
                         help='Body-size threshold (bytes) for soft-404 flagging')
-    parser.add_argument('--status-field', type=int, default=9,
-                        help='1-indexed field containing the HTTP status code')
-    parser.add_argument('--url-field', type=int, default=7,
+    parser.add_argument('--status-field', type=field_index, default=9,
+                        help='1-indexed whitespace field containing the HTTP '
+                             'status code (default 9)')
+    parser.add_argument('--url-field', type=field_index, default=7,
                         help='1-indexed field containing the URL (fallback '
-                             'if the quoted request line is unparseable)')
-    parser.add_argument('--size-field', type=int, default=10,
-                        help='1-indexed field containing the response size')
-    parser.add_argument('--rtime-field', type=int, default=None,
-                        help='1-indexed field containing the response time. '
+                             'if no quoted request line is found)')
+    parser.add_argument('--size-field', type=field_index, default=10,
+                        help='1-indexed field containing the response size (default 10)')
+    parser.add_argument('--rtime-field', type=field_index, default=None,
+                        help='Field containing the response time; negative '
+                             'counts from the end (-1 is the last field). '
                              'If unset, TTFB percentiles are omitted.')
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
-    report = analyze(args)
+    try:
+        report = analyze(args)
+    except (OSError, EOFError) as e:
+        print(f'error: cannot read {args.log}: {e}', file=sys.stderr)
+        return 2
 
     if args.output:
-        with open(args.output, 'w', encoding='utf-8') as f:
-            json.dump(report, f, indent=2)
+        try:
+            with open(args.output, 'w', encoding='utf-8') as f:
+                json.dump(report, f, indent=2)
+        except OSError as e:
+            print(f'error: cannot write {args.output}: {e}', file=sys.stderr)
+            return 2
     else:
         json.dump(report, sys.stdout, indent=2)
         sys.stdout.write('\n')
 
     write_summary(report, sys.stderr)
+    return 0
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())
