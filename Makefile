@@ -61,7 +61,8 @@ JS_CHAPTERS := \
   chapter-10-internal-linking \
   chapter-11-internationalization \
   chapter-12-url-design \
-  chapter-15-robots-txt
+  chapter-15-robots-txt \
+  chapter-16-crawl-budget
 
 # Chapters with shell-script smoke tests.
 SH_CHAPTERS := \

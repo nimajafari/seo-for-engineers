@@ -1,1 +1,4 @@
-requests>=2.32.0
+# The scripts use only the standard library. certifi supplies CA roots
+# for python.org macOS builds that ship without a trust store.
+certifi>=2026.11.20
+pytest>=9.2.0

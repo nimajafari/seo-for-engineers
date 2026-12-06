@@ -1,0 +1,7 @@
+// Wrangler configuration for strip-tracking-params-worker.js.
+// Deploy with: npx wrangler@4 deploy
+{
+  "name": "strip-tracking-params",
+  "main": "strip-tracking-params-worker.js",
+  "compatibility_date": "2026-11-20"
+}

@@ -14,6 +14,32 @@ const TRACKING_PARAMS = [
 
 const TRACKING_PARAM_SET = new Set(TRACKING_PARAMS);
 
+// The name of one raw `name=value` query pair, percent-decoded the way
+// URLSearchParams would decode it, so `utm%5Fsource` still matches.
+function paramName(pair) {
+  const raw = pair.split('=', 1)[0].replaceAll('+', ' ');
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+// Return the URL with tracking parameters removed, or null when there
+// are none. The pairs that stay are kept byte for byte: rebuilding the
+// query through URLSearchParams would re-encode them (`/` to `%2F`,
+// `%20` to `+`, `?flag` to `?flag=`) and redirect to yet another
+// variant of the URL instead of the canonical one.
+function stripTrackingParams(href) {
+  const url = new URL(href);
+  if (!url.search) return null;
+  const pairs = url.search.slice(1).split('&');
+  const kept = pairs.filter((pair) => !TRACKING_PARAM_SET.has(paramName(pair)));
+  if (kept.length === pairs.length) return null;
+  url.search = kept.some((pair) => pair !== '') ? `?${kept.join('&')}` : '';
+  return url.toString();
+}
+
 export default {
   async fetch(request) {
     // Only GET/HEAD are safe to 301-redirect. Other methods (POST,
@@ -23,28 +49,10 @@ export default {
       return fetch(request);
     }
 
-    const url = new URL(request.url);
-
-    if (!url.search) {
+    const cleanUrl = stripTrackingParams(request.url);
+    if (cleanUrl === null) {
       return fetch(request);
     }
-
-    const toDelete = [];
-    for (const [name] of url.searchParams) {
-      if (TRACKING_PARAM_SET.has(name)) {
-        toDelete.push(name);
-      }
-    }
-
-    if (toDelete.length === 0) {
-      return fetch(request);
-    }
-
-    for (const name of toDelete) {
-      url.searchParams.delete(name);
-    }
-
-    const cleanUrl = url.toString();
 
     // Short max-age so a TRACKING_PARAMS update propagates within an
     // hour. A 301 is already cached aggressively by browsers; pinning
