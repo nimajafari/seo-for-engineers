@@ -14,25 +14,40 @@ accepts query parameters.
 
 from __future__ import annotations
 
-from typing import Callable
+import functools
+from collections.abc import Callable, Collection
 from urllib.parse import parse_qsl, urlencode
 
+from facet_classifier import DEFAULT_TRACKING_PARAMS
 
-def canonicalize_query_string(query_string: str) -> str:
+# Only these methods are redirected: a 301 turns a POST into a GET and
+# drops its body in most clients.
+REDIRECT_METHODS = frozenset({"GET", "HEAD"})
+
+
+def canonicalize_query_string(
+    query_string: str,
+    preserve_case: Collection[str] = DEFAULT_TRACKING_PARAMS,
+) -> str:
     """Return the canonical form of a query string.
 
     Normalization rules:
       - Parameters sorted alphabetically by key.
-      - Values lowercased and stripped of surrounding whitespace.
+      - Values stripped of surrounding whitespace and lowercased,
+        except for the parameters in preserve_case (by default the
+        tracking and session parameters: click IDs and session IDs
+        are case-sensitive, and lowercasing them breaks attribution
+        and sessions).
       - Empty values dropped.
       - Multi-valued parameters preserve their original order within key.
 
-    Returns the same string if it is already canonical.
+    The result is stable: canonicalizing it again returns it unchanged,
+    so the redirect cannot loop.
     """
     pairs = parse_qsl(query_string, keep_blank_values=False)
 
     cleaned = [
-        (key, value.lower().strip())
+        (key, value.strip() if key in preserve_case else value.lower().strip())
         for key, value in pairs
         if value.strip()
     ]
@@ -53,31 +68,37 @@ def should_normalize(path: str) -> bool:
     return True
 
 
+def redirect_target(method: str, path: str, raw_query: str) -> str | None:
+    """The URL to 301 to, or None when the request should be served.
+
+    `path` must be the full path the client requested, including any
+    prefix the app is mounted under.
+    """
+    if method.upper() not in REDIRECT_METHODS or not raw_query:
+        return None
+    if not should_normalize(path):
+        return None
+    canonical_qs = canonicalize_query_string(raw_query)
+    if canonical_qs == raw_query:
+        return None
+    return f"{path}?{canonical_qs}" if canonical_qs else path
+
+
 # Django adapter
 try:
     from django.http import HttpResponsePermanentRedirect
 
     def normalize_query_redirect(view_func: Callable) -> Callable:
         """Django decorator. 301 to the canonical query order if needed."""
+        @functools.wraps(view_func)
         def wrapper(request, *args, **kwargs):
-            if not should_normalize(request.path):
-                return view_func(request, *args, **kwargs)
-            if not request.GET:
-                return view_func(request, *args, **kwargs)
-
-            raw_qs = request.META.get("QUERY_STRING", "")
-            canonical_qs = canonicalize_query_string(raw_qs)
-
-            if canonical_qs != raw_qs:
-                target = request.path
-                if canonical_qs:
-                    target = f"{target}?{canonical_qs}"
+            target = redirect_target(
+                request.method, request.path, request.META.get("QUERY_STRING", ""),
+            )
+            if target is not None:
                 return HttpResponsePermanentRedirect(target)
-
             return view_func(request, *args, **kwargs)
 
-        wrapper.__name__ = view_func.__name__
-        wrapper.__doc__ = view_func.__doc__
         return wrapper
 
 except ImportError:
@@ -91,24 +112,20 @@ except ImportError:
 
 # Flask adapter
 try:
-    from flask import request as flask_request, redirect
+    from flask import redirect
+    from flask import request as flask_request
 
     def flask_normalize_query():
         """Flask before_request hook. 301 to the canonical query order."""
-        if not should_normalize(flask_request.path):
-            return None
-        if not flask_request.query_string:
-            return None
-
-        raw_qs = flask_request.query_string.decode("utf-8")
-        canonical_qs = canonicalize_query_string(raw_qs)
-
-        if canonical_qs != raw_qs:
-            target = flask_request.path
-            if canonical_qs:
-                target = f"{target}?{canonical_qs}"
+        # Browsers send a query as percent-encoded ASCII, but a raw
+        # non-UTF-8 byte must not turn into a 500.
+        raw_qs = flask_request.query_string.decode("utf-8", errors="replace")
+        # script_root is the prefix the app is mounted under (/shop).
+        target = redirect_target(
+            flask_request.method, flask_request.script_root + flask_request.path, raw_qs,
+        )
+        if target is not None:
             return redirect(target, code=301)
-
         return None
 
 except ImportError:
