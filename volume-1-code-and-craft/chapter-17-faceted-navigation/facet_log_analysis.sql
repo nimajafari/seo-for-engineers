@@ -28,15 +28,18 @@
 
 SELECT
   CASE
-    WHEN regexp_contains(request_uri, r'\butm_')         THEN 'tracking'
-    WHEN regexp_contains(request_uri, r'\bsessionid=')   THEN 'session'
-    WHEN regexp_contains(request_uri, r'\bsid=')         THEN 'session'
-    WHEN regexp_contains(request_uri, r'\bsort=')        THEN 'sort'
-    WHEN regexp_contains(request_uri, r'\bper_page=')    THEN 'per_page'
-    WHEN regexp_contains(request_uri, r'\bview=')        THEN 'view'
-    WHEN regexp_contains(request_uri, r'\bpage=')        THEN 'pagination'
-    WHEN regexp_contains(request_uri, r'\?.*=.*&.*=')    THEN 'multi_facet'
-    WHEN regexp_contains(request_uri, r'\?[^=]+=')       THEN 'single_facet'
+    -- Parameter names are matched only right after ? or & (or ; for
+    -- Java's ;jsessionid=), so a path like /blog/utm_guide or a value
+    -- like ?ref=utm_spring is not mistaken for one. The names mirror
+    -- the tracking and transparent sets in facet_classifier.py.
+    WHEN regexp_contains(request_uri, r'[?&](utm_[A-Za-z_]*|gclid|gbraid|wbraid|dclid|fbclid|msclkid|mc_cid|mc_eid|_ga|_gl)=') THEN 'tracking'
+    WHEN regexp_contains(request_uri, r'(?i)[?&;](sessionid|sid|phpsessid|jsessionid)=') THEN 'session'
+    WHEN regexp_contains(request_uri, r'[?&](sort|order)=')                       THEN 'sort'
+    WHEN regexp_contains(request_uri, r'[?&](per_page|page_size|items_per_page)=') THEN 'per_page'
+    WHEN regexp_contains(request_uri, r'[?&](view|display)=')                     THEN 'view'
+    WHEN regexp_contains(request_uri, r'[?&]page=')                               THEN 'pagination'
+    WHEN regexp_contains(request_uri, r'\?.*=.*&.*=')                             THEN 'multi_facet'
+    WHEN regexp_contains(request_uri, r'\?[^=]+=')                                THEN 'single_facet'
     ELSE 'clean_url'
   END AS url_class,
   COUNT(*) AS requests,
@@ -54,6 +57,7 @@ ORDER BY requests DESC;
 --
 -- The same classification rolled up by week. Use this to track
 -- whether facet treatment is improving or degrading after a deploy.
+-- Keep its CASE in sync with Query 1's.
 -- A successful Tier 1 promotion should show clean_url and
 -- single_facet share rising; a regression shows multi_facet share
 -- climbing.
@@ -61,9 +65,15 @@ ORDER BY requests DESC;
 SELECT
   DATE_TRUNC(request_date, WEEK) AS week,
   CASE
-    WHEN regexp_contains(request_uri, r'\butm_|\bsessionid=|\bsid=') THEN 'wasted'
-    WHEN regexp_contains(request_uri, r'\?.*=.*&.*=')                THEN 'multi_facet'
-    WHEN regexp_contains(request_uri, r'\?[^=]+=')                   THEN 'single_facet'
+    -- Same classification as Query 1.
+    WHEN regexp_contains(request_uri, r'[?&](utm_[A-Za-z_]*|gclid|gbraid|wbraid|dclid|fbclid|msclkid|mc_cid|mc_eid|_ga|_gl)=') THEN 'tracking'
+    WHEN regexp_contains(request_uri, r'(?i)[?&;](sessionid|sid|phpsessid|jsessionid)=') THEN 'session'
+    WHEN regexp_contains(request_uri, r'[?&](sort|order)=')                       THEN 'sort'
+    WHEN regexp_contains(request_uri, r'[?&](per_page|page_size|items_per_page)=') THEN 'per_page'
+    WHEN regexp_contains(request_uri, r'[?&](view|display)=')                     THEN 'view'
+    WHEN regexp_contains(request_uri, r'[?&]page=')                               THEN 'pagination'
+    WHEN regexp_contains(request_uri, r'\?.*=.*&.*=')                             THEN 'multi_facet'
+    WHEN regexp_contains(request_uri, r'\?[^=]+=')                                THEN 'single_facet'
     ELSE 'clean_url'
   END AS url_class,
   COUNT(*) AS requests

@@ -10,6 +10,11 @@ session-only URL patterns remain blocked. This is the minimum
 defensive check for any deploy that touches robots.txt on a site
 with faceted navigation.
 
+Rules are evaluated with Google's semantics (google_robots.py):
+wildcards, longest match, exact user-agent tokens. Python's
+urllib.robotparser gives different answers for typical facet rules
+such as `Disallow: /*?*sessionid=`.
+
 For broader robots.txt validation including catch-all-Disallow
 detection, asset-path blocking, and assertion-suite formats, see
 the Chapter 15 tooling at
@@ -17,12 +22,18 @@ volume-1-code-and-craft/chapter-15-robots-txt/robots-ci-check.py.
 
 Usage:
     python check_robots_facets.py https://www.example.com/robots.txt
+    python check_robots_facets.py public/robots.txt
 
-Exit code 0 if all assertions pass, 1 otherwise.
+Exit codes: 0 all assertions pass, 1 an assertion failed, 2 usage
+error or robots.txt could not be read (a 5xx, 429 or network error;
+a 4xx means no rules, as it does for Google).
 """
 
 import sys
-import urllib.robotparser
+
+from google_robots import RobotsTxt, RobotsUnavailable, load_robots
+
+USER_AGENT = "Googlebot"
 
 # URLs that MUST remain crawlable for indexing to work.
 # Extend this list with every Tier 1 URL pattern in your site.
@@ -55,29 +66,42 @@ BLOCKED_URLS = [
 ]
 
 
-def check_robots(robots_txt_url: str) -> bool:
-    rp = urllib.robotparser.RobotFileParser()
-    rp.set_url(robots_txt_url)
-    rp.read()
+def failures(robots: RobotsTxt, critical=CRITICAL_URLS, blocked=BLOCKED_URLS) -> list[str]:
+    """Return one message per failed assertion."""
+    messages = [
+        f"{url} is blocked but should be crawlable"
+        for url in critical if not robots.can_fetch(USER_AGENT, url)
+    ]
+    messages += [
+        f"{url} is crawlable but should be blocked"
+        for url in blocked if robots.can_fetch(USER_AGENT, url)
+    ]
+    return messages
 
-    ok = True
-    for url in CRITICAL_URLS:
-        if not rp.can_fetch("Googlebot", url):
-            print(f"FAIL: {url} is blocked but should be crawlable")
-            ok = False
-    for url in BLOCKED_URLS:
-        if rp.can_fetch("Googlebot", url):
-            print(f"FAIL: {url} is crawlable but should be blocked")
-            ok = False
 
-    if ok:
+def check_robots(source: str) -> bool:
+    """Load robots.txt from a URL or file and print the result.
+    Raises RobotsUnavailable if it cannot be read."""
+    found = failures(load_robots(source))
+    for message in found:
+        print(f"FAIL: {message}")
+    if not found:
         print(f"OK: {len(CRITICAL_URLS)} crawlable, "
               f"{len(BLOCKED_URLS)} blocked, all assertions passed")
-    return ok
+    return not found
+
+
+def main(argv=None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if len(argv) != 1:
+        print("usage: check_robots_facets.py <robots.txt URL or file>", file=sys.stderr)
+        return 2
+    try:
+        return 0 if check_robots(argv[0]) else 1
+    except RobotsUnavailable as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        print("usage: check_robots_facets.py <robots.txt URL>", file=sys.stderr)
-        sys.exit(2)
-    sys.exit(0 if check_robots(sys.argv[1]) else 1)
+    sys.exit(main())

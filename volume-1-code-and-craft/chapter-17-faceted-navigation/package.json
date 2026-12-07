@@ -1,0 +1,11 @@
+{
+  "name": "chapter-17-faceted-navigation",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

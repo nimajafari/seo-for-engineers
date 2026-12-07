@@ -12,33 +12,41 @@ modes:
 Both modes test the same architectural contract:
 
   - Tier 1 URLs: 200, index/follow, self-canonical.
-  - Tier 2 URLs: 200, index/follow, canonical to base.
+  - Tier 2 URLs: 200, index/follow, canonical to base (or a 301/308
+    to it).
   - Tier 3 URLs: 200, noindex/follow, self-canonical or no canonical.
-  - Tier 4 URLs: disallowed in robots.txt.
+  - Tier 4 URLs: disallowed in robots.txt (Google's semantics).
   - Empty-result facets: 404 (not 200 with empty results).
 """
 
 from __future__ import annotations
 
-import urllib.robotparser
+import re
+from urllib.parse import urljoin
 
 import pytest
 
 from facet_classifier import (
     IndexingTier,
     classify_request,
+    clear_indexable_combinations,
     register_indexable_combination,
 )
-
+from google_robots import RobotsUnavailable, load_robots
 
 # --- Test fixtures: the facet registry under test ----------------
 
 def setup_module(module):
     """Register the curated Tier 1 combinations for the test catalog."""
+    clear_indexable_combinations("shoes")
     register_indexable_combination("shoes", {"color": "black"})
     register_indexable_combination("shoes", {"color": "white"})
     register_indexable_combination("shoes", {"brand": "nike"})
     register_indexable_combination("shoes", {"category": "running"})
+
+
+def teardown_module(module):
+    clear_indexable_combinations("shoes")
 
 
 # --- Local-mode tests (classifier semantics) --------------------
@@ -112,6 +120,18 @@ class TestClassifierLocal:
             "shoes", {"color": "RED"}
         ).tier == IndexingTier.INDEXABLE
 
+    def test_curated_facet_with_sort_canonicalizes_to_facet(self):
+        c = classify_request("shoes", {"color": "black", "sort": "price_asc"})
+        assert c.tier == IndexingTier.CANONICALIZED
+        assert c.meta_robots == "index, follow"
+        assert c.canonical_url.endswith("/category/shoes?color=black")
+
+    def test_multi_valued_query_params_are_accepted(self):
+        # dict(request.GET.lists()) in Django, dict(request.args.lists()) in Flask.
+        c = classify_request("shoes", {"color": ["black"], "utm_source": ["x"]})
+        assert c.tier == IndexingTier.CANONICALIZED
+        assert c.canonical_url.endswith("/category/shoes?color=black")
+
 
 # --- HTTP-mode tests (live origin) ------------------------------
 
@@ -122,32 +142,70 @@ def http_client(base_url):
     import requests
     session = requests.Session()
     session.headers.update({
-        "User-Agent": "FacetHeadTagTester/1.0 (+chapter-17-tooling)",
+        "User-Agent": "FacetHeadTagTester/2.0 (+chapter-17-tooling)",
     })
     return session
 
 
-def _extract_head_tags(html: str) -> dict:
-    """Return canonical_url and meta_robots from an HTML response."""
+# Directives that carry a value after a colon; anything else before a
+# colon in X-Robots-Tag names the crawler the directives are for.
+_VALUED_DIRECTIVES = {"max-snippet", "max-image-preview", "max-video-preview", "unavailable_after"}
+
+
+def _canonical(response) -> str | None:
+    """The canonical URL from <link rel=canonical> or a Link header,
+    resolved against the response URL (relative canonicals are valid)."""
     from bs4 import BeautifulSoup
-    soup = BeautifulSoup(html, "html.parser")
-
-    canonical = None
-    canonical_link = soup.find("link", rel="canonical")
-    if canonical_link and canonical_link.get("href"):
-        canonical = canonical_link["href"].strip()
-
-    meta_robots = None
-    meta_tag = soup.find("meta", attrs={"name": "robots"})
-    if meta_tag and meta_tag.get("content"):
-        meta_robots = meta_tag["content"].strip().lower()
-
-    return {"canonical": canonical, "meta_robots": meta_robots}
+    soup = BeautifulSoup(response.text, "html.parser")
+    link = soup.find("link", rel="canonical")
+    href = link.get("href") if link else None
+    if not href:
+        href = response.links.get("canonical", {}).get("url")
+    return urljoin(response.url, href.strip()) if href else None
 
 
-def _x_robots_tag(response) -> str | None:
-    header = response.headers.get("X-Robots-Tag")
-    return header.strip().lower() if header else None
+def _robots_directives(response) -> set[str]:
+    """Every robots directive that applies to Googlebot, from
+    <meta name="robots">, <meta name="googlebot"> and X-Robots-Tag.
+    Google applies all of them, so a noindex in any one counts."""
+    from bs4 import BeautifulSoup
+    soup = BeautifulSoup(response.text, "html.parser")
+    directives = set()
+    for meta in soup.find_all("meta", attrs={"name": re.compile(r"^(robots|googlebot)$", re.IGNORECASE)}):
+        directives.update(d.strip().lower() for d in meta.get("content", "").split(","))
+    # requests joins repeated X-Robots-Tag headers with ", ".
+    agent = None
+    for raw in response.headers.get("X-Robots-Tag", "").split(","):
+        directive = raw.strip().lower()
+        name, sep, rest = directive.partition(":")
+        if sep and name.strip() not in _VALUED_DIRECTIVES:
+            agent, directive = name.strip(), rest.strip()
+        if agent in (None, "googlebot"):
+            directives.add(directive)
+    directives.discard("")
+    return directives
+
+
+def _get(http_client, url):
+    return http_client.get(url, allow_redirects=False)
+
+
+def _same(a: str, b: str) -> bool:
+    return a.rstrip("/") == b.rstrip("/")
+
+
+def _assert_canonicalizes_to(resp, url, expected):
+    """Either a permanent redirect to expected, or 200 with a canonical
+    to it. Both are acceptable; the chapter argues for either."""
+    if resp.status_code in (301, 308):
+        location = urljoin(url, resp.headers["Location"])
+        assert _same(location.split("?")[0], expected), f"{url} redirects to {location}"
+        return
+    assert resp.status_code == 200, f"expected 200 or 301/308, got {resp.status_code}"
+    assert "noindex" not in _robots_directives(resp)
+    canonical = _canonical(resp)
+    assert canonical is not None and _same(canonical, expected), \
+        f"{url} must canonicalize to {expected}; got {canonical}"
 
 
 class TestHeadTagsHTTP:
@@ -155,84 +213,76 @@ class TestHeadTagsHTTP:
 
     def test_base_category_serves_index_and_self_canonical(self, http_client, base_url):
         url = f"{base_url.rstrip('/')}/category/shoes"
-        resp = http_client.get(url, allow_redirects=False)
+        resp = _get(http_client, url)
         assert resp.status_code == 200, f"expected 200, got {resp.status_code}"
 
-        tags = _extract_head_tags(resp.text)
-        x_robots = _x_robots_tag(resp)
-        robots_directive = tags["meta_robots"] or x_robots or ""
+        directives = _robots_directives(resp)
+        assert "noindex" not in directives, \
+            f"base category {url} should be indexable; saw {sorted(directives)}"
+        canonical = _canonical(resp)
+        assert canonical is not None, "base category must have a canonical tag"
+        assert _same(canonical, url), \
+            f"base category should have a self-canonical; got {canonical}"
 
-        assert "noindex" not in robots_directive, \
-            f"base category {url} should be indexable; saw '{robots_directive}'"
-        assert tags["canonical"] is not None, "base category must have a canonical tag"
-        assert tags["canonical"].rstrip("/") == url.rstrip("/"), \
-            "base category should have a self-canonical"
+    def test_curated_facet_serves_index_and_self_canonical(self, http_client, base_url):
+        url = f"{base_url.rstrip('/')}/category/shoes?color=black"
+        resp = _get(http_client, url)
+        assert resp.status_code == 200, f"expected 200, got {resp.status_code}"
+        assert "noindex" not in _robots_directives(resp)
+        canonical = _canonical(resp)
+        assert canonical is not None and _same(canonical, url), \
+            f"curated facet {url} should have a self-canonical; got {canonical}"
 
     def test_uncurated_facet_serves_noindex(self, http_client, base_url):
         url = f"{base_url.rstrip('/')}/category/shoes?color=neon-green"
-        resp = http_client.get(url, allow_redirects=False)
+        resp = _get(http_client, url)
         assert resp.status_code == 200
 
-        tags = _extract_head_tags(resp.text)
-        x_robots = _x_robots_tag(resp)
-        robots_directive = tags["meta_robots"] or x_robots or ""
-
-        assert "noindex" in robots_directive, \
-            f"uncurated facet {url} must emit noindex; saw '{robots_directive}'"
+        directives = _robots_directives(resp)
+        assert "noindex" in directives, \
+            f"uncurated facet {url} must emit noindex; saw {sorted(directives)}"
 
     def test_noindex_facet_has_no_cross_canonical(self, http_client, base_url):
         url = f"{base_url.rstrip('/')}/category/shoes?color=neon-green"
-        resp = http_client.get(url, allow_redirects=False)
-        tags = _extract_head_tags(resp.text)
-
-        if tags["canonical"]:
-            assert tags["canonical"].rstrip("/") == url.rstrip("/").split("?")[0] + "?color=neon-green", \
+        canonical = _canonical(_get(http_client, url))
+        if canonical:
+            assert _same(canonical, url), \
                 f"noindex page must use self-canonical or no canonical, " \
-                f"never a cross-canonical to a different URL; got {tags['canonical']}"
+                f"never a cross-canonical to a different URL; got {canonical}"
+
+    def test_transparent_parameter_canonicalizes_to_base(self, http_client, base_url):
+        url = f"{base_url.rstrip('/')}/category/shoes?sort=price_asc"
+        base_category = f"{base_url.rstrip('/')}/category/shoes"
+        _assert_canonicalizes_to(_get(http_client, url), url, base_category)
 
     def test_tracking_url_canonicalizes_to_base(self, http_client, base_url):
         url = f"{base_url.rstrip('/')}/category/shoes?utm_source=newsletter"
         base_category = f"{base_url.rstrip('/')}/category/shoes"
-        resp = http_client.get(url, allow_redirects=False)
+        _assert_canonicalizes_to(_get(http_client, url), url, base_category)
 
-        # Either the origin 301s to base, or it serves 200 with a canonical
-        # to base. Both are acceptable; the chapter argues for either.
-        if resp.status_code in (301, 308):
-            location = resp.headers["Location"].split("?")[0]
-            assert location.rstrip("/") == base_category.rstrip("/")
-        else:
-            assert resp.status_code == 200
-            tags = _extract_head_tags(resp.text)
-            assert tags["canonical"] is not None
-            assert tags["canonical"].rstrip("/") == base_category.rstrip("/"), \
-                f"tracking URL must canonicalize to base; got {tags['canonical']}"
+
+@pytest.fixture
+def live_robots(http_client, robots_url):
+    if robots_url is None:
+        pytest.skip("--robots-url not provided")
+    try:
+        return load_robots(robots_url)
+    except RobotsUnavailable as e:
+        pytest.fail(str(e))
 
 
 class TestRobotsTxt:
-    """Assert blocked patterns are actually disallowed in production."""
+    """Assert blocked patterns are actually disallowed in production,
+    evaluated with Google's robots.txt semantics."""
 
-    def test_session_pattern_is_blocked(self, http_client, robots_url, base_url):
-        if robots_url is None:
-            pytest.skip("--robots-url not provided")
-
-        rp = urllib.robotparser.RobotFileParser()
-        rp.set_url(robots_url)
-        rp.read()
-
+    def test_session_pattern_is_blocked(self, live_robots, base_url):
         blocked_url = f"{base_url.rstrip('/')}/category/shoes?sessionid=abc123"
-        assert not rp.can_fetch("Googlebot", blocked_url), \
+        assert not live_robots.can_fetch("Googlebot", blocked_url), \
             f"session URL {blocked_url} must be disallowed in robots.txt"
 
-    def test_internal_search_is_blocked(self, http_client, robots_url, base_url):
-        if robots_url is None:
-            pytest.skip("--robots-url not provided")
-
-        rp = urllib.robotparser.RobotFileParser()
-        rp.set_url(robots_url)
-        rp.read()
-
+    def test_internal_search_is_blocked(self, live_robots, base_url):
         search_url = f"{base_url.rstrip('/')}/search?q=anything"
-        assert not rp.can_fetch("Googlebot", search_url), \
+        assert not live_robots.can_fetch("Googlebot", search_url), \
             f"internal search {search_url} should be disallowed in robots.txt"
 
 
@@ -242,6 +292,6 @@ class TestEmptyResultFacets:
     def test_impossible_combination_returns_404(self, http_client, base_url):
         # A facet combination that should yield zero products.
         url = f"{base_url.rstrip('/')}/category/shoes?color=neon-green&size=99"
-        resp = http_client.get(url, allow_redirects=False)
+        resp = _get(http_client, url)
         assert resp.status_code == 404, \
             f"empty-result facet {url} must return 404, not {resp.status_code}"
