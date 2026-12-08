@@ -9,56 +9,63 @@ IP ranges, extracts the path from the URI, anonymizes IPs after
 verification, and writes ZSTD-compressed Parquet.
 
 The enrich-once-query-many pattern the chapter argues for.
+
+Exit status: 0 on success, 2 on a usage error, unreadable input, or
+IP ranges that could not be loaded (unless --allow-missing-ranges).
 """
 
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import ipaddress
-import os
 import sys
+from pathlib import Path
 
 import duckdb
 
-THIS_DIR = os.path.dirname(os.path.abspath(__file__))
-SPEC = importlib.util.spec_from_file_location(
-    'verify_crawler', os.path.join(THIS_DIR, 'verify_crawler.py')
-)
-VC = importlib.util.module_from_spec(SPEC)
-# Register before exec_module so dataclass introspection (which reads
-# sys.modules[cls.__module__] on Python 3.14+) can resolve the module.
-sys.modules['verify_crawler'] = VC
-SPEC.loader.exec_module(VC)
+import verify_crawler as VC
+
+# Column types for read_json. Declaring them (instead of letting
+# DuckDB infer them) keeps the Parquet schema stable: a day whose
+# request_time is all null still gets a DOUBLE column, and the
+# timestamp is parsed with its UTC offset.
+INPUT_COLUMNS = {
+    'timestamp': 'TIMESTAMPTZ',
+    'remote_addr': 'VARCHAR',
+    'method': 'VARCHAR',
+    'host': 'VARCHAR',
+    'uri': 'VARCHAR',
+    'status': 'INTEGER',
+    'bytes_sent': 'BIGINT',
+    'referer': 'VARCHAR',
+    'user_agent': 'VARCHAR',
+    'request_time': 'DOUBLE',
+}
 
 
 def anonymize_ip(ip_str: str) -> str:
-    """Truncate the last octet of IPv4 or last 80 bits of IPv6."""
+    """Zero the last octet of IPv4 or the last 80 bits of IPv6."""
     if not ip_str:
         return ''
     try:
-        ip = ipaddress.ip_address(ip_str)
+        ip = VC.parse_ip(ip_str)
     except ValueError:
         return ''
-    if isinstance(ip, ipaddress.IPv4Address):
-        parts = ip_str.split('.')
-        return '.'.join(parts[:3] + ['0'])
-    # IPv6: keep first 48 bits (3 hextets), zero the rest.
-    expanded = ip.exploded.split(':')
-    return ':'.join(expanded[:3] + ['0'] * 5)
+    prefix = 24 if ip.version == 4 else 48
+    return str(ipaddress.ip_network(f'{ip}/{prefix}', strict=False)
+               .network_address)
 
 
-def build_verifier(crawler_filter: list | None):
-    crawlers = VC.load_all_crawlers(crawler_filter)
-    purpose_lookup = {
-        name: c.purpose for name, c in crawlers.items()
-    }
+def build_verifier(crawler_filter: list | None,
+                   cache_dir: Path | None = None,
+                   strict: bool = True):
+    crawlers = VC.load_all_crawlers(crawler_filter, cache_dir=cache_dir,
+                                    strict=strict)
+    classify = VC.make_classifier(crawlers)
+    purpose_lookup = {name: c.purpose for name, c in crawlers.items()}
 
     def verify(ip_str: str) -> str:
-        if not ip_str:
-            return ''
-        crawler = VC.classify_ip(ip_str, crawlers)
-        return crawler or ''
+        return (classify(ip_str) or '') if ip_str else ''
 
     def purpose(crawler: str) -> str:
         return purpose_lookup.get(crawler, '')
@@ -68,17 +75,22 @@ def build_verifier(crawler_filter: list | None):
 
 def _sql_quote(value: str) -> str:
     """SQL string-literal escape for paths that we have to embed
-    directly into COPY ... TO and read_json_auto(), neither of which
+    directly into COPY ... TO and read_json(), neither of which
     accepts parameter binding."""
     return value.replace("'", "''")
 
 
 def enrich(input_glob: str, output_path: str,
            crawler_filter: list | None,
-           anonymize: bool) -> None:
-    con = duckdb.connect(':memory:')
+           anonymize: bool,
+           cache_dir: Path | None = None,
+           strict: bool = True) -> None:
+    verify, purpose = build_verifier(crawler_filter, cache_dir, strict)
 
-    verify, purpose = build_verifier(crawler_filter)
+    con = duckdb.connect(':memory:')
+    # Timestamps are stored as UTC wall-clock time. Without this,
+    # TIMESTAMPTZ -> TIMESTAMP converts to the machine's time zone.
+    con.execute("SET TimeZone = 'UTC'")
     con.create_function('verify_crawler', verify, ['VARCHAR'], 'VARCHAR')
     con.create_function('crawler_purpose', purpose, ['VARCHAR'], 'VARCHAR')
 
@@ -95,10 +107,15 @@ def enrich(input_glob: str, output_path: str,
 
     input_sql = _sql_quote(input_glob)
     output_sql = _sql_quote(output_path)
+    columns_sql = '{' + ', '.join(
+        f"'{name}': '{sql_type}'" for name, sql_type in INPUT_COLUMNS.items()
+    ) + '}'
 
     # CTE so verify_crawler() is invoked once per row instead of
     # three times (once for the column, once for crawler_purpose,
-    # once for the verified_googlebot flag).
+    # once for the verified_googlebot flag). Inside the CTE,
+    # remote_addr in verify_crawler() is the raw input column, so
+    # verification sees the full address before anonymization.
     con.execute(f"""
         COPY (
             WITH typed AS (
@@ -108,13 +125,15 @@ def enrich(input_glob: str, output_path: str,
                     method,
                     host,
                     uri,
-                    regexp_extract(uri, '^([^?]+)', 1) AS path,
+                    regexp_extract(uri, '^([^?]*)', 1) AS path,
                     status,
                     bytes_sent,
                     user_agent,
                     request_time,
                     verify_crawler(remote_addr) AS verified_crawler
-                FROM read_json_auto('{input_sql}')
+                FROM read_json('{input_sql}',
+                               format = 'newline_delimited',
+                               columns = {columns_sql})
             )
             SELECT
                 timestamp,
@@ -164,25 +183,42 @@ def enrich(input_glob: str, output_path: str,
             sys.stderr.write(f'  {crawler:25s} {count:>10}\n')
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--input', required=True,
-                        help='Input glob, e.g. logs/raw/access-*.ndjson')
+                        help='Input path or glob, e.g. '
+                             "'logs/raw/access-*.ndjson.gz'")
     parser.add_argument('--output', required=True,
                         help='Output Parquet file path')
     parser.add_argument('--crawlers',
-                        help='Comma-separated subset of crawler names')
+                        help='Comma-separated subset of: '
+                             + ', '.join(VC.CRAWLER_NAMES))
     parser.add_argument('--no-anonymize', action='store_true',
                         help='Keep full IP addresses (default: anonymize)')
-    args = parser.parse_args()
+    parser.add_argument('--cache-dir', type=Path, default=VC.CACHE_DIR,
+                        help='IP-range cache directory '
+                             f'(default {VC.CACHE_DIR})')
+    parser.add_argument('--allow-missing-ranges', action='store_true',
+                        help='Warn instead of failing when a range list '
+                             'cannot be loaded')
+    args = parser.parse_args(argv)
 
     crawler_filter: list | None = (
         args.crawlers.split(',') if args.crawlers else None
     )
 
-    enrich(args.input, args.output, crawler_filter,
-           anonymize=not args.no_anonymize)
+    try:
+        enrich(args.input, args.output, crawler_filter,
+               anonymize=not args.no_anonymize,
+               cache_dir=args.cache_dir,
+               strict=not args.allow_missing_ranges)
+    except (ValueError, VC.RangesUnavailable, duckdb.Error) as exc:
+        sys.stderr.write(f'error: {exc}\n')
+        return 2
+    return 0
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())
