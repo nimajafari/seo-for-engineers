@@ -1,4 +1,5 @@
-duckdb>=1.1.0
-numpy>=1.26.0
-pyarrow>=18.0.0
-requests>=2.32.0
+# duckdb's Python UDFs (create_function) need numpy at runtime.
+certifi>=2026.11.20
+duckdb>=2.0.1
+numpy>=2.4.6
+pytest>=9.2.0

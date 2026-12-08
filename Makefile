@@ -12,7 +12,8 @@
 # Requirements:
 #   - Python 3.11+ with venv module
 #   - Node 20+ with npx (TypeScript and JavaScript chapters)
-#   - DuckDB CLI (only for chapter 18)
+#   - DuckDB CLI (optional; only chapter 18's README examples use it,
+#     its tests use the duckdb Python package)
 
 # Run `make help` for a list of available targets.
 
