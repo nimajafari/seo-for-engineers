@@ -27,10 +27,10 @@ python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-Node.js:
+Node.js (22 or later):
 
 ```bash
-npm install
+npm ci
 ```
 
 ## Artifacts
@@ -52,6 +52,11 @@ The module exports:
 - `isValidUrl(value)`, a strict URL validator. Exposed because
   validating CMS-supplied URLs is useful in other places (sitemap
   generation, redirect handling).
+- `toSearchParams(input)`, which turns a `URLSearchParams`, a query
+  string, or a Next.js `searchParams` record into `URLSearchParams`,
+  keeping array values as repeated keys. (`new URLSearchParams(record)`
+  joins `['2', '3']` into `2,3`.) `computeCanonical` accepts any of
+  these shapes for `params` directly.
 - `DEFAULT_INDEXABLE_PARAMS`, the default set of query parameter
   names that survive into the canonical. Override per-call via
   `CanonicalInputs.indexableParams`.
@@ -60,29 +65,44 @@ The implementation handles the five inputs the chapter names: CMS
 override, path, locale, query parameters, and origin
 (environment-configurable so preview deploys do not emit
 production canonicals). The origin is read from `SITE_ORIGIN`,
-with `NEXT_PUBLIC_SITE_ORIGIN` as the Next.js-style fallback. The
-helper throws if neither is set, so a misconfigured preview deploy
-fails loudly instead of emitting wrong canonicals.
+with `NEXT_PUBLIC_SITE_ORIGIN` as the Next.js-style fallback; a base
+path (`https://example.com/docs`) is kept. The helper throws if
+neither is set, or if the value is not an absolute http(s) URL, so a
+misconfigured preview deploy fails loudly instead of emitting wrong
+canonicals.
+
+A query string or fragment on `path` (Next.js `asPath`, for
+example) is split off and the query filtered like `params`, so
+tracking parameters cannot leak into the canonical that way. A valid
+override is returned normalized (trimmed, lowercased host), and the
+derived URL is percent-encoded.
 
 The accompanying test file `canonical_helper.test.ts` exercises
 the failure modes the chapter warns about: empty CMS overrides,
 malformed CMS overrides, non-indexable parameters, parameter
 order normalization, and environment-specific origin handling.
 
-Usage in a Next.js page:
+Usage in a Next.js (App Router, 15 or later) page, where `params`
+and `searchParams` are promises:
 
 ```typescript
 import { computeCanonical } from '@/lib/seo/canonical_helper';
 
-export async function generateMetadata({ params, searchParams }) {
-  const post = await getPost(params.slug);
+type Props = {
+  params: Promise<{ slug: string }>;
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
+};
+
+export async function generateMetadata({ params, searchParams }: Props) {
+  const { slug } = await params;
+  const post = await getPost(slug);
   if (!post) return { title: 'Not found' };
 
   const canonical = computeCanonical({
     override: post.seo?.canonicalOverride,
     path: `/blog/${post.slug}`,
     locale: post.locale,
-    params: new URLSearchParams(searchParams),
+    params: await searchParams,
   });
 
   return {
@@ -92,11 +112,12 @@ export async function generateMetadata({ params, searchParams }) {
 }
 ```
 
-Run the tests with any TypeScript test runner. The file uses
-Node's built-in `node:test`, which has no extra dependencies:
+The tests use Node's built-in `node:test`, run through `tsx`
+(installed by `npm ci`):
 
 ```bash
-SITE_ORIGIN=https://example.com npx tsx --test canonical_helper.test.ts
+npm test                 # both TypeScript test files
+npm run typecheck        # tsc against tsconfig.json
 ```
 
 ### `product_schema.tsx`
@@ -111,18 +132,25 @@ The component:
 
 - Accepts a `Product` type that matches the Schema.org `Product`
   fields the file emits.
-- Conditionally includes optional fields (`brand`, `aggregateRating`,
-  `review`) rather than emitting them with `null` or empty strings,
-  which is the schema-correct behavior.
+- Conditionally includes optional fields (`description`, `image`,
+  `brand`, `aggregateRating`) rather than emitting them with `null`,
+  empty strings, empty lists, or zero counts, which is the
+  schema-correct behavior. Relative image URLs are resolved against
+  the origin.
 - Uses `dangerouslySetInnerHTML` to emit raw JSON, which is the
   current recommended pattern for JSON-LD in React Server
   Components (React's default JSX escaping breaks JSON syntax).
+  Because that bypasses React's escaping, the JSON goes through
+  `serializeJsonLd`, which escapes `<`, `>` and `&`: with plain
+  `JSON.stringify`, a CMS description containing `</script>` ends
+  the element and injects whatever follows into the page.
 
 This file is a reference template, not a runnable artifact on its
 own. Copy it into your own components directory and adapt the
 `Product` type to match your CMS schema. The test file
-`product_schema.test.tsx` validates that the rendered JSON parses
-as valid JSON and that the optional-field behavior works as
+`product_schema.test.tsx` renders the component with
+`react-dom/server`, checks that the JSON parses (including with a
+hostile description), and that the optional-field behavior works as
 described.
 
 ### `headless_seo_audit.py`
@@ -131,16 +159,22 @@ The Chapter 19 diagnostics checklist as a runnable script. Given
 a URL, the script fetches it with a configurable user agent and
 asserts the SEO properties the chapter requires:
 
-- HTTP status is `200` for content URLs, `404` for known-missing
-  URLs (passed via `--expect-404`), `301` for known-moved URLs
-  (passed via `--expect-301`).
-- `X-Robots-Tag` header is absent for indexable URLs, contains
-  `noindex` for non-indexable ones.
-- Response body is non-empty (not a CSR-only shell).
+- HTTP status is `200` for content URLs, `404` or `410` for
+  known-missing URLs (`--expect-404`, `--expect-410`), and a
+  permanent redirect for known-moved URLs (`--expect-301 TARGET`
+  accepts `301` or `308`, the status Next.js uses for
+  `permanent: true`).
+- Neither the `X-Robots-Tag` header nor a `<meta name="robots">` or
+  `<meta name="googlebot">` tag says `noindex` or `none` to
+  Googlebot. Directives scoped to other crawlers
+  (`otherbot: noindex`) are ignored.
+- The body carries at least 100 characters of visible text
+  (`--min-text-chars`), so a client-side rendering shell fails no
+  matter how much script it contains.
 - `<title>` tag is present and non-empty.
 - `<meta name="description">` is present.
-- `<link rel="canonical">` is present and points at a valid
-  absolute URL.
+- Exactly one `<link rel="canonical">` is present, and it points
+  at a valid absolute URL. Google ignores conflicting canonicals.
 - At least one JSON-LD `<script>` block is present.
 - All JSON-LD blocks parse as valid JSON.
 - The `og:title`, `og:description`, and `og:image` meta tags are
@@ -148,8 +182,8 @@ asserts the SEO properties the chapter requires:
 
 The script reports each assertion individually, with the URL, the
 expected value, the observed value, and pass/fail. It exits 0
-when all assertions pass and 1 otherwise, so it slots cleanly
-into CI.
+when all assertions pass, 1 when any fails, and 2 when a URL cannot
+be fetched or no URL was given, so it slots cleanly into CI.
 
 Usage:
 
@@ -165,10 +199,19 @@ python headless_seo_audit.py \
 # Audit a batch from stdin, one URL per line
 cat urls.txt | python headless_seo_audit.py --batch
 
+# Relative paths from stdin against a base URL (its path is kept)
+printf '/\n/products/widget\n' \
+  | python headless_seo_audit.py --batch --base-url https://staging.example.com
+
 # Assert a URL returns 404
 python headless_seo_audit.py --expect-404 https://www.example.com/deleted-post
 
-# Output JSON for machine parsing
+# Assert a permanent redirect (301 or 308) to a target
+python headless_seo_audit.py \
+  --expect-301 https://www.example.com/products/widget-2 \
+  https://www.example.com/products/widget
+
+# Output JSON for machine parsing (an array with --batch)
 python headless_seo_audit.py --json https://www.example.com/products/widget
 ```
 
@@ -188,7 +231,12 @@ changes type, and the frontend silently breaks.
 The validator works against any JSON response. You define the
 contract as a Python dict mapping field paths to expected types
 and constraints; the validator walks the contract and reports
-violations.
+violations. A contract file is checked first: an unknown rule name
+(`nulable`) or type is an error rather than a check that silently
+never runs. The rules are `type` (`string`, `boolean`, `integer`,
+`number`, `array`, `object`; `true` is not a number), `nullable`,
+`non_empty`, `enum`, `iso_datetime` (a real calendar date-time,
+not just the shape), and `valid_url_or_null`.
 
 Out of the box, the script ships with a default contract that
 matches the chapter's recommended minimum SEO field set:
@@ -222,11 +270,32 @@ python cms_contract_validator.py \
   --contract custom_contract.json \
   --url https://api.cms.example.com/posts/hello-world
 
-# Batch mode: validate a list of record IDs
+# Batch mode: validate a list of record IDs (URL-encoded into {id})
 python cms_contract_validator.py \
   --url 'https://api.cms.example.com/posts/{id}' \
   --batch ids.txt
+
+# REST response wrapping the record: point at it
+python cms_contract_validator.py \
+  --url https://api.cms.example.com/posts/hello-world \
+  --record-path data
+
+# GraphQL batch: each line becomes $slug (change with --batch-var),
+# merged into --variables; also require locale coverage
+python cms_contract_validator.py \
+  --graphql https://api.cms.example.com/graphql \
+  --query @test/page-by-slug.gql \
+  --variables '{"locale": "en"}' \
+  --batch slugs.txt \
+  --require-locales en,de,fr
 ```
+
+`--require-locales` checks locale coverage: every listed locale must
+be the record's own (the `locale` variable) or appear in its
+`alternateLocales` list. A GraphQL record that comes back `null` is
+reported as not found. The exit status is 0 when every record
+passes, 1 when any has violations, and 2 for usage errors, an
+invalid contract, or a failed fetch.
 
 The contract is itself a Python data structure or a JSON file,
 making it easy to extend with your own custom fields, locale
@@ -277,6 +346,19 @@ the chapter implies but does not enumerate:
 - **Recovery time objective.** How quickly the team commits to
   restoring the signal after an incident.
 
+## Tests
+
+```bash
+python -m pytest -q      # the Python scripts, against a local server
+npm test                 # canonical_helper and product_schema
+# or, from the repository root (runs npm ci first if needed):
+make test CHAPTER=chapter-19-headless
+make test-ts-chapter-19-headless
+```
+
+The pytest suite in [`tests/`](tests/) serves pages, redirects and a
+GraphQL endpoint from a local HTTP server, so it needs no network.
+
 ## Wiring into CI
 
 The pipeline shape Chapter 19 argues for is three gates: contract
@@ -291,9 +373,10 @@ audit against the production origin after deploy.
     cd volume-1-code-and-craft/chapter-19-headless
     pip install -r requirements.txt
     python cms_contract_validator.py \
-      --graphql ${{ secrets.CMS_GRAPHQL_URL }} \
-      --query @../../../queries/page-by-slug.gql \
-      --batch ../../../test/canonical-records.txt
+      --graphql "${{ secrets.CMS_GRAPHQL_URL }}" \
+      --query @test/page-by-slug.gql \
+      --variables '{"locale": "en"}' \
+      --batch "$GITHUB_WORKSPACE/seo/canonical-slugs.txt"
 ```
 
 **Post-deploy staging audit:**
@@ -302,8 +385,8 @@ audit against the production origin after deploy.
 - name: Audit staging deploy
   run: |
     cd volume-1-code-and-craft/chapter-19-headless
-    cat test/representative-urls.txt \
-      | python headless_seo_audit.py --batch --base-url https://staging.example.com
+    python headless_seo_audit.py --batch --base-url https://staging.example.com \
+      < "$GITHUB_WORKSPACE/seo/representative-urls.txt"
 ```
 
 **Post-deploy production audit:**
@@ -312,9 +395,13 @@ audit against the production origin after deploy.
 - name: Audit production
   run: |
     cd volume-1-code-and-craft/chapter-19-headless
-    cat test/representative-urls.txt \
-      | python headless_seo_audit.py --batch --base-url https://www.example.com
+    python headless_seo_audit.py --batch --base-url https://www.example.com \
+      < "$GITHUB_WORKSPACE/seo/representative-urls.txt"
 ```
+
+`seo/canonical-slugs.txt` and `seo/representative-urls.txt` stand
+for lists you keep in your own repository: one slug or one path per
+line, `#` for comments.
 
 Combined, these implement the chapter's argument that headless
 SEO correctness is checked at every system boundary: at the CMS,
