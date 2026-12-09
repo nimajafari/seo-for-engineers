@@ -6,13 +6,19 @@
  * and aggregateRating are emitted only when data is present, not
  * with null or zero.
  *
- * Run with:
+ * Run with (after npm install):
  *   npx tsx --test product_schema.test.tsx
  */
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildProductJsonLd, type Product } from './product_schema';
+import { renderToStaticMarkup } from 'react-dom/server';
+import {
+  buildProductJsonLd,
+  ProductSchema,
+  serializeJsonLd,
+  type Product,
+} from './product_schema';
 
 const baseProduct: Product = {
   handle: 'example-widget',
@@ -117,4 +123,44 @@ test('serializes to valid JSON', () => {
   assert.equal(parsed['@type'], 'Product');
   assert.equal(parsed.brand['@type'], 'Brand');
   assert.equal(parsed.aggregateRating.reviewCount, 23);
+});
+test('omits empty description, image list and brand name', () => {
+  const jsonLd = buildProductJsonLd(
+    { ...baseProduct, description: '  ', images: [{ url: '' }], brand: { name: '' } },
+    ORIGIN,
+  );
+  assert.equal('description' in jsonLd, false);
+  assert.equal('image' in jsonLd, false);
+  assert.equal('brand' in jsonLd, false);
+});
+
+test('resolves relative image URLs and tolerates a trailing slash on origin', () => {
+  const jsonLd = buildProductJsonLd(
+    { ...baseProduct, handle: 'red shoe', images: [{ url: '/media/shoe.jpg' }] },
+    'https://www.example.com/',
+  );
+  assert.deepEqual(jsonLd.image, ['https://www.example.com/media/shoe.jpg']);
+  const offers = jsonLd.offers as Record<string, unknown>;
+  assert.equal(offers.url, 'https://www.example.com/products/red%20shoe');
+});
+
+const HOSTILE = 'Fits </script><script>alert(document.domain)</script> & more \u2028';
+
+test('serializeJsonLd cannot close the script element', () => {
+  const serialized = serializeJsonLd({ description: HOSTILE });
+  assert.equal(/[<>&\u2028\u2029]/.test(serialized), false);
+  assert.deepEqual(JSON.parse(serialized), { description: HOSTILE });
+});
+
+test('ProductSchema renders one script whose JSON round-trips', () => {
+  const html = renderToStaticMarkup(
+    <ProductSchema product={{ ...baseProduct, description: HOSTILE }} origin={ORIGIN} />,
+  );
+  // Exactly one closing tag: the description did not end the element.
+  assert.equal(html.match(/<\/script>/g)?.length, 1);
+  const match = html.match(/^<script type="application\/ld\+json">(.*)<\/script>$/s);
+  assert.ok(match, html);
+  const parsed = JSON.parse(match[1]);
+  assert.equal(parsed.description, HOSTILE);
+  assert.equal(parsed['@type'], 'Product');
 });
