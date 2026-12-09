@@ -174,10 +174,13 @@ test-ts-$(1):
 	@echo "================================================================"
 	@cd $(VOL1)/$(1) && \
 	  if command -v npx >/dev/null 2>&1; then \
+	    if [ -f package-lock.json ] && [ ! -d node_modules ]; then \
+	      npm ci --no-audit --no-fund --loglevel=error || exit 1; \
+	    fi; \
 	    for f in *.test.ts *.test.tsx; do \
 	      [ -f "$$$$f" ] || continue; \
 	      echo "  running $$$$f"; \
-	      SITE_ORIGIN=https://example.com npx --yes tsx --test "$$$$f"; \
+	      SITE_ORIGIN=https://example.com npx --yes tsx --test "$$$$f" || exit 1; \
 	    done; \
 	  else \
 	    echo "  npx not installed; skipping TypeScript tests"; \

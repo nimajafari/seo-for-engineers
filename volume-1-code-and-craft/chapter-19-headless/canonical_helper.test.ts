@@ -12,7 +12,12 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { computeCanonical, isValidUrl } from './canonical_helper';
+import {
+  computeCanonical,
+  DEFAULT_INDEXABLE_PARAMS,
+  isValidUrl,
+  toSearchParams,
+} from './canonical_helper';
 
 // Ensure tests have a deterministic origin.
 process.env.SITE_ORIGIN = 'https://example.com';
@@ -77,17 +82,91 @@ test('drops non-indexable parameters', () => {
   assert.equal(result, 'https://example.com/blog?page=2');
 });
 
-test('sorts retained parameters alphabetically', () => {
-  // Synthetic case where two params are in the indexable set.
-  // (The default set only has "page"; this test reaches into
-  // the module to verify the sorting logic on the retained set.)
+test('keeps the last value of a repeated parameter', () => {
   const params = new URLSearchParams('page=3&page=2');
   const result = computeCanonical({
     path: '/blog',
     params,
   });
-  // URLSearchParams collapses repeated keys; we get the last value.
-  assert.ok(result.includes('page=2'));
+  assert.equal(result, 'https://example.com/blog?page=2');
+});
+
+test('sorts retained parameters alphabetically', () => {
+  const result = computeCanonical({
+    path: '/search',
+    params: new URLSearchParams('q=shoes&utm_source=x&page=2&category=men'),
+    indexableParams: new Set([...DEFAULT_INDEXABLE_PARAMS, 'q', 'category']),
+  });
+  assert.equal(result, 'https://example.com/search?category=men&page=2&q=shoes');
+});
+
+test('filters a query string carried on the path', () => {
+  // Next.js asPath and similar include the query and fragment.
+  const result = computeCanonical({ path: '/blog?utm_source=x&page=4#top' });
+  assert.equal(result, 'https://example.com/blog?page=4');
+});
+
+test('accepts a Next.js searchParams record with repeated keys', () => {
+  // new URLSearchParams(record) would join the array into "2,3".
+  const result = computeCanonical({
+    path: '/blog',
+    params: { page: ['2', '3'], utm_source: 'x', empty: undefined },
+  });
+  assert.equal(result, 'https://example.com/blog?page=3');
+  assert.equal(toSearchParams({ a: ['1', '2'], b: undefined }).toString(), 'a=1&a=2');
+});
+
+test('normalizes a valid override', () => {
+  assert.equal(
+    computeCanonical({ override: '  https://Other.Example.com/x?y=1\n', path: '/b' }),
+    'https://other.example.com/x?y=1',
+  );
+  assert.equal(
+    computeCanonical({ override: 'http:other.example.com/x', path: '/b' }),
+    'http://other.example.com/x',
+  );
+});
+
+test('percent-encodes non-ASCII paths', () => {
+  assert.equal(
+    computeCanonical({ path: '/café/menü' }),
+    'https://example.com/caf%C3%A9/men%C3%BC',
+  );
+});
+
+test('origin: trailing slashes trimmed, base path kept', () => {
+  const saved = process.env.SITE_ORIGIN;
+  try {
+    process.env.SITE_ORIGIN = 'https://example.com//';
+    assert.equal(computeCanonical({ path: '/blog' }), 'https://example.com/blog');
+    process.env.SITE_ORIGIN = 'https://example.com/docs/';
+    assert.equal(computeCanonical({ path: '/intro', locale: 'de' }),
+      'https://example.com/docs/de/intro');
+  } finally {
+    process.env.SITE_ORIGIN = saved;
+  }
+});
+
+test('throws when the origin is not an absolute URL', () => {
+  const saved = process.env.SITE_ORIGIN;
+  try {
+    process.env.SITE_ORIGIN = 'example.com';
+    assert.throws(() => computeCanonical({ path: '/blog' }), /absolute http\(s\) URL/);
+  } finally {
+    process.env.SITE_ORIGIN = saved;
+  }
+});
+
+test('falls back to NEXT_PUBLIC_SITE_ORIGIN when SITE_ORIGIN is empty', () => {
+  const saved = process.env.SITE_ORIGIN;
+  try {
+    process.env.SITE_ORIGIN = '';
+    process.env.NEXT_PUBLIC_SITE_ORIGIN = 'https://public.example.com';
+    assert.equal(computeCanonical({ path: '/a' }), 'https://public.example.com/a');
+  } finally {
+    process.env.SITE_ORIGIN = saved;
+    delete process.env.NEXT_PUBLIC_SITE_ORIGIN;
+  }
 });
 
 test('omits search string when no indexable params present', () => {
@@ -135,6 +214,7 @@ test('isValidUrl rejects relative URLs', () => {
 test('isValidUrl rejects non-http(s) protocols', () => {
   assert.equal(isValidUrl('ftp://example.com'), false);
   assert.equal(isValidUrl('javascript:alert(1)'), false);
+  assert.equal(isValidUrl('mailto:a@example.com'), false);
 });
 
 test('isValidUrl rejects empty and null', () => {
