@@ -51,6 +51,35 @@ interface ProductSchemaProps {
   origin: string;
 }
 
+function nonEmpty(value: string | null | undefined): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function absoluteUrl(url: string, base: string): string {
+  try {
+    return new URL(url, `${base}/`).href;
+  } catch {
+    return url;
+  }
+}
+
+/**
+ * Serialize JSON-LD for a <script> element. JSON.stringify alone is
+ * not safe there: a CMS value containing "</script>" ends the
+ * element early and whatever follows runs as HTML. Escaping <, >
+ * and & as \u003c, \u003e and \u0026 keeps the JSON identical to a
+ * JSON parser while giving the HTML parser nothing to act on;
+ * U+2028 and U+2029 are escaped for older JavaScript parsers.
+ */
+export function serializeJsonLd(jsonLd: unknown): string {
+  return JSON.stringify(jsonLd)
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/&/g, '\\u0026')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+}
+
 /**
  * Build a Schema.org Product JSON-LD object from a Product.
  *
@@ -62,16 +91,15 @@ export function buildProductJsonLd(
   product: Product,
   origin: string,
 ): Record<string, unknown> {
+  const base = origin.replace(/\/+$/, '');
   const jsonLd: Record<string, unknown> = {
     '@context': 'https://schema.org',
     '@type': 'Product',
     name: product.displayName,
-    description: product.description,
-    image: product.images.map((i) => i.url),
     sku: product.sku,
     offers: {
       '@type': 'Offer',
-      url: `${origin}/products/${product.handle}`,
+      url: `${base}/products/${encodeURIComponent(product.handle)}`,
       priceCurrency: product.price.currencyCode,
       price: product.price.amount,
       availability: product.availableForSale
@@ -82,8 +110,23 @@ export function buildProductJsonLd(
 
   // Optional fields: include only when data is present.
   // Emitting brand with null or aggregateRating with zero counts
-  // is a Schema.org violation that Rich Results Test will flag.
-  if (product.brand) {
+  // is a Schema.org violation that Rich Results Test will flag,
+  // and an empty description or image list is no better.
+  if (nonEmpty(product.description)) {
+    jsonLd.description = product.description;
+  }
+
+  // Relative CMS asset paths are resolved against the origin;
+  // structured data needs absolute URLs.
+  const images = product.images
+    .map((image) => image.url)
+    .filter(nonEmpty)
+    .map((url) => absoluteUrl(url.trim(), base));
+  if (images.length > 0) {
+    jsonLd.image = images;
+  }
+
+  if (product.brand && nonEmpty(product.brand.name)) {
     jsonLd.brand = {
       '@type': 'Brand',
       name: product.brand.name,
@@ -112,8 +155,9 @@ export function ProductSchema({ product, origin }: ProductSchemaProps) {
     <script
       type="application/ld+json"
       // React escapes JSX content by default, which breaks JSON syntax.
-      // dangerouslySetInnerHTML is the standard pattern for JSON-LD in React.
-      dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd) }}
+      // dangerouslySetInnerHTML is the standard pattern for JSON-LD in
+      // React, so the serializer must do the escaping React would.
+      dangerouslySetInnerHTML={{ __html: serializeJsonLd(jsonLd) }}
     />
   );
 }
