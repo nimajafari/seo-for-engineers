@@ -49,9 +49,10 @@ TS_CHAPTERS := \
 
 # Chapters with Node (node:test) unit tests and/or browser-side JS
 # modules. The rule node --check's every *.js and *.mjs (syntax smoke, no module
-# resolution) and runs node --test where suites exist; both work with no
-# install step, since the suites import only node:test/node:assert and a
-# sibling module.
+# resolution) and runs node --test where suites exist. A chapter with a
+# package-lock.json gets npm ci first (when node_modules is absent), so
+# tests that need a real dependency run; without one, suites must import
+# only node:test/node:assert and sibling modules, or skip.
 JS_CHAPTERS := \
   chapter-02-rendering \
   chapter-05-javascript-rendering \
@@ -204,6 +205,9 @@ test-js-$(1):
 	  if ! command -v node >/dev/null 2>&1; then \
 	    echo "  node not installed; skipping JavaScript checks"; \
 	  else \
+	    if [ -f package-lock.json ] && [ ! -d node_modules ]; then \
+	      npm ci --no-audit --no-fund --loglevel=error || exit 1; \
+	    fi; \
 	    for f in *.js *.mjs; do \
 	      [ -f "$$$$f" ] || continue; \
 	      node --check "$$$$f" && echo "  ✓ $$$$f parses" \
