@@ -38,3 +38,6 @@ book-chapters/
 
 # Lighthouse CI filesystem reports (chapter 5 lighthouserc.yml)
 lhci-reports/
+
+# Book manuscript (Markdown sources)
+Volume 1 MarkDown/
